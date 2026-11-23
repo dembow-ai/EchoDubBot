@@ -95,16 +95,16 @@ PY
 
   DELIVERY_OK=0
   if [[ "${ECHO_DUB_DELIVERY_ASK:-1}" == "1" && "$ok" -gt 0 && -n "${BOT_TOKEN:-}" ]]; then
-    read -r DCOUNT DSIZE DTOKEN DPAYLOAD < <(/usr/bin/python3 - "$MARKER" "$OUT_DIR" "$TITLE" "$ECHO_DUB_TELEGRAM_CHAT_ID" "$ECHO_DUB_REQUESTER_USER_ID" "$DELIVERY_DIR" <<'PY'
-import json, os, secrets, sys
+    read -r DCOUNT DSIZE DTOKEN DPAYLOAD < <(/usr/bin/python3 - "$MARKER" "$OUT_DIR" "$TITLE" "$ECHO_DUB_TELEGRAM_CHAT_ID" "$ECHO_DUB_REQUESTER_USER_ID" "$DELIVERY_DIR" "$MANIFEST" <<'PY'
+import json, os, re, secrets, sys, unicodedata
 from pathlib import Path
 
-marker, root, title, chat, requester, outdir = sys.argv[1:7]
+marker, root, title, chat, requester, outdir, manifest_path = sys.argv[1:8]
 marker_mtime = Path(marker).stat().st_mtime
 root_path = Path(root)
 outdir = Path(outdir)
 exts = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".aiff"}
-files = []
+all_files = []
 for dirpath, _, names in os.walk(root_path):
     for name in names:
         path = Path(dirpath) / name
@@ -112,7 +112,47 @@ for dirpath, _, names in os.walk(root_path):
             stat = path.stat()
         except OSError:
             continue
-        if path.suffix.lower() in exts and stat.st_size > 0 and stat.st_mtime >= marker_mtime - 1:
+        if path.suffix.lower() in exts and stat.st_size > 0:
+            all_files.append(path)
+
+
+def normalise(value):
+    text = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode()
+    text = text.replace("&", " and ")
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+
+files = [
+    path for path in all_files
+    if path.stat().st_mtime >= marker_mtime - 1
+]
+if not files:
+    # Downloaders skip tracks already in their library. Recover those files
+    # by matching each requested artist/title against the library filenames.
+    try:
+        wanted = [
+            str(item.get("title") or "")
+            for item in json.load(open(manifest_path)).get("tracks") or []
+        ]
+    except (OSError, ValueError):
+        wanted = []
+    seen = set()
+    for raw_title in wanted:
+        full = normalise(raw_title)
+        track_title = normalise(raw_title.split(" - ", 1)[-1])
+        matches = []
+        for needle in (full, track_title):
+            if not needle:
+                continue
+            matches = [
+                path for path in all_files
+                if needle in normalise(path.stem) and str(path) not in seen
+            ]
+            if matches:
+                break
+        if matches:
+            path = min(matches, key=lambda item: len(item.stem))
+            seen.add(str(path))
             files.append(path)
 files.sort(key=lambda item: (item.stat().st_mtime, str(item)))
 if not files:
