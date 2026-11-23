@@ -1637,6 +1637,24 @@ async def queue_spotify_dl(
         known = label or title or "that Spotify link"
         measure_artist = str(result.get("artist") or spotify.get("artist") or "").strip()
         measure_title = str(result.get("title") or spotify.get("title") or "").strip()
+        if measure_artist and measure_title:
+            try:
+                payload = await run_orpheus_catalog_search(
+                    f"{measure_artist} {measure_title}", kind="track", limit=8
+                )
+                winner, _, _ = pick_orpheus_dl_match(
+                    payload,
+                    query_artist=measure_artist,
+                    query_title=measure_title,
+                )
+            except Exception:
+                winner = None
+            if winner and winner.get("url"):
+                service = (winner.get("service") or "Tidal").capitalize()
+                await note.edit_text(f"Spotify → {service} · {known}")
+                return await queue_lossless_dl(
+                    update, context, title=known, url=str(winner["url"])
+                )
         links = await asyncio.to_thread(
             track_resolver.purchase_links, measure_artist, measure_title
         )

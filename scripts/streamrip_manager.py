@@ -7,7 +7,7 @@ from pathlib import Path
 READY_FILE = Path(
     os.getenv("STREAMRIP_READY_FILE", "/root/.config/streamrip/available-sources")
 )
-SUPPORTED_SOURCES = {"qobuz", "tidal", "deezer"}
+SUPPORTED_SOURCES = {"qobuz"}
 
 
 def source_for_url(url: str) -> str:
