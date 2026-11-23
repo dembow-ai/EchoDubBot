@@ -211,7 +211,7 @@ fix_audio_metadata() {
 format_meta_card() {
   local f="$1"
   # Initialize every local - script runs under `set -u`.
-  local artist="" title="" album="" date="" genre="" trackno=""
+  local artist="" title="" album="" date="" genre="" trackno="" label="" catalog=""
   local codec="" rate="" bits="" chans="" dur_s="" br_bps=""
   local dur_fmt="" rate_fmt="" bits_fmt="" br_fmt="" line="" tech=""
   local key="" val=""
@@ -223,6 +223,10 @@ format_meta_card() {
   [[ -z "$date" ]] && date="$(meta "$f" year)"
   genre="$(meta "$f" genre)"
   [[ -z "$genre" ]] && genre="$(meta "$f" GENRE)"
+  label="$(meta "$f" label)"
+  [[ -z "$label" ]] && label="$(meta "$f" LABEL)"
+  catalog="$(meta "$f" catalognumber)"
+  [[ -z "$catalog" ]] && catalog="$(meta "$f" CATALOGNUMBER)"
   trackno="$(meta "$f" track)"
   [[ -z "$trackno" ]] && trackno="$(meta "$f" TRACK)"
   [[ -z "$artist" ]] && artist="$(meta "$f" ARTIST)"
@@ -299,6 +303,8 @@ format_meta_card() {
   [[ -n "$trackno" ]] && line="$(printf "%s\nTrack: %s" "$line" "$trackno")"
   [[ -n "$date" ]] && line="$(printf "%s\nDate: %s" "$line" "$date")"
   [[ -n "$genre" ]] && line="$(printf "%s\nGenre: %s" "$line" "$genre")"
+  [[ -n "$label" ]] && line="$(printf "%s\nLabel: %s" "$line" "$label")"
+  [[ -n "$catalog" ]] && line="$(printf "%s\nCatalog: %s" "$line" "$catalog")"
 
   local tech=""
   [[ -n "$dur_fmt" ]] && tech="${tech}${tech:+ · }${dur_fmt}"
@@ -777,6 +783,7 @@ for idx in "${!CANDS[@]}"; do
   track="${CANDS[$idx]}"
   tbase=$(basename "$track")
   tsize=$(stat -c%s "$track" 2>/dev/null || echo 0)
+  fix_audio_metadata "$track"
   meta_text=""
   if ! meta_text="$(format_meta_card "$track")"; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: format_meta_card failed for $tbase" >&2

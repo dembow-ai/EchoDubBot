@@ -41,6 +41,12 @@ class TagFixTests(unittest.TestCase):
         self.assertEqual(tags["title"], "Fancy Song")
         self.assertEqual(tags["artist"], "Fancy Artist")
 
+    def test_generic_filename_does_not_overwrite_title(self):
+        path = Path("test.flac")
+        with mock.patch.object(mod, "_probe", return_value={"title": "Real Title"}):
+            tags = mod._tags(path)
+        self.assertEqual(tags["title"], "Real Title")
+
     def test_keeps_richer_existing_tag(self):
         path = Path("03. Fancy Artist - Fancy Song.flac")
         with mock.patch.object(

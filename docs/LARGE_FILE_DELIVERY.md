@@ -188,7 +188,7 @@ If the bot restarts during an upload, pending offers are marked failed at startu
 
 ## Audio metadata
 
-Before a file is sent to Telegram or offered through croc, `music-tag-fix` fills missing title, artist, album, track, and date tags from an `Artist - Title` filename. MP3 files get ID3v2.3 plus ID3v1; FLAC and other formats use their native tags. Existing tags are kept and unchanged files are not rewritten.
+Before a file is sent to Telegram or offered through croc, `music-tag-fix` fills missing title, artist, album, track, and date tags from an `Artist - Title` filename. It also looks up missing **label**, **catalog number**, and **genre** on MusicBrainz using the album and artist, with a 7-day local cache; failure is non-fatal. MP3 files get ID3v2.3 plus ID3v1; FLAC and other formats use their native tags. Existing tags are kept and unchanged files are not rewritten.
 
 ## Re-downloading an existing track
 
