@@ -47,6 +47,7 @@ For every extracted track:
    - If an ISRC is known and no candidate matches it, the track becomes `missing`; incorrect candidates are not offered.
    - MusicBrainz is rate-limited to one request per second and cached.
 7. **Target preference:** Qobuz → Tidal → Deezer. Qobuz is preferred because it can seed a Qobuz playlist; Tidal is preferred over Deezer because the current Tidal path is verified Hi-Res lossless.
+   - **Deezer is disabled by default.** `ECHO_DUB_DEEZER_LOSSLESS=0` means Deezer is not searched or offered. Set it to `1` only after the saved Orpheus Deezer session is Premium/HiFi and a lossless download has been verified.
 8. **Cache** every outcome for 30 days in SQLite. Cached data includes the target service, target ID/URL, confidence, status, reason, and review candidates.
 
 ### Status buckets
