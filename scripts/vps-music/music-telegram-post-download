@@ -84,7 +84,7 @@ esac
 
 
 normalize_media_name() {
-  printf "%s" "$1" | tr "[:upper:]" "[:lower:]"     | sed -E 's/\.(flac|mp3|m4a|aac|ogg|opus|aiff)$//'     | sed -E 's/[^a-z0-9]+/ /g; s/^ +//; s/ +$//'
+  printf "%s" "$1" | tr "[:upper:]" "[:lower:]"     | sed -E 's/\.(flac|mp3|m4a|aac|ogg|opus|aiff)$//'     | sed -E 's/[^a-z0-9]+/ /g; s/^ +//; s/ +$//'     | sed -E 's/^[0-9]+ +//'
 }
 
 # Deduplicated downloads return "already exists" without producing a new file.
@@ -123,10 +123,12 @@ elif [[ "$strict" -eq 1 ]]; then
     find "$ROOT" -type f -name "*.aiff" \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
       | sort -Vu || true
   )
+  REUSED=0
   if [[ ${#CANDS[@]} -eq 0 ]]; then
     existing="$(find_existing_audio || true)"
     if [[ -n "$existing" && -f "$existing" && "${existing,,}" == *.aiff ]]; then
       CANDS=("$existing")
+      REUSED=1
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: reusing existing $(basename "$existing")"
     else
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — no new .aiff after marker (conversion may have failed or not run)"
@@ -148,6 +150,7 @@ else
     existing="$(find_existing_audio || true)"
     if [[ -n "$existing" && -f "$existing" ]]; then
       CANDS=("$existing")
+      REUSED=1
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: reusing existing $(basename "$existing")"
     else
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no new or matching existing audio found for this job"
@@ -283,7 +286,7 @@ format_meta_card() {
   esac
 
   if [[ -n "$artist" || -n "$title" ]]; then
-    line="$(printf "%s — %s" "${artist:-Unknown artist}" "${title:-Unknown title}")"
+    line="$(printf "%s - %s" "${artist:-Unknown artist}" "${title:-Unknown title}")"
   else
     line="$(basename "$f")"
   fi
@@ -322,7 +325,7 @@ album="$(meta "$FIRST" album)"
 if [[ -z "$artist" && -z "$title" ]]; then
   CAPTION="${JOB_TITLE:-$BASE}"
 else
-  CAPTION="$(printf "%s — %s" "${artist:-Unknown artist}" "${title:-Unknown title}")"
+  CAPTION="$(printf "%s - %s" "${artist:-Unknown artist}" "${title:-Unknown title}")"
   [[ -n "$album" ]] && CAPTION="$(printf "%s\n%s" "$CAPTION" "$album")"
 fi
 # Telegram caption limit 1024
@@ -518,6 +521,66 @@ PY
   return 0
 }
 
+offer_resend() {
+  local file="$1"
+  local size base dir token title
+  size="$(stat -c%s "$file" 2>/dev/null || echo 0)"
+  [[ "$size" -gt 0 ]] || return 4
+  base="$(basename "$file")"
+  title="$(printf "%s" "${JOB_TITLE:-$base}" | sed 's/ — / - /g')"
+  dir="${ECHO_DUB_DELIVERY_DIR:-/root/bots/echodubbot/playlist_deliveries}"
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  token="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(6))')"
+
+  OFFER_DIR="$dir" OFFER_TOKEN="$token" OFFER_FILE="$file" OFFER_TITLE="$title" \
+  OFFER_CHAT="${ECHO_DUB_TELEGRAM_CHAT_ID:-}" OFFER_USER="${ECHO_DUB_REQUESTER_USER_ID:-}" \
+  OFFER_SIZE="$size" OFFER_MAX="$MAX_DOC" \
+  /usr/bin/python3 - <<'PY'
+import json, os
+from pathlib import Path
+out = Path(os.environ["OFFER_DIR"])
+token = os.environ["OFFER_TOKEN"]
+size = int(os.environ["OFFER_SIZE"])
+limit = int(os.environ["OFFER_MAX"])
+title = os.environ["OFFER_TITLE"]
+manifest = out / f"{token}.json"
+manifest.write_text(json.dumps({
+    "token": token,
+    "title": title,
+    "chat_id": str(os.environ.get("OFFER_CHAT", "")),
+    "requester_id": str(os.environ.get("OFFER_USER", "")),
+    "files": [os.environ["OFFER_FILE"]],
+    "size": size,
+}))
+manifest.chmod(0o600)
+buttons = []
+if size <= limit:
+    buttons.append({"text": "📱 Send to chat", "callback_data": f"pld:t:{token}"})
+buttons.append({"text": "🔐 Upload via croc", "callback_data": f"pld:z:{token}"})
+payload = {
+    "chat_id": os.environ.get("OFFER_CHAT", ""),
+    "text": (
+        f"♻️ Already downloaded\n{title}\n\nWant me to send it again?"
+    ),
+    "reply_markup": {"inline_keyboard": [buttons]},
+}
+(out / f"{token}.payload.json").write_text(json.dumps(payload))
+(out / f"{token}.payload.json").chmod(0o600)
+PY
+
+  if curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -H "Content-Type: application/json" \
+      --data-binary "@${dir}/${token}.payload.json" >/dev/null; then
+    rm -f "$dir/${token}.payload.json"
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: resend prompt=$token size=$size file=$base"
+    return 0
+  fi
+  rm -f "$dir/${token}.payload.json"
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: resend prompt failed token=$token"
+  return 3
+}
+
 send_for_chat() {
   local id="$1" file="$2" base="$3" size="$4" meta_text="${5:-}"
   id="$(echo "$id" | xargs)"
@@ -602,6 +665,11 @@ send_for_chat() {
   fi
   return "$rc"
 }
+
+if [[ "${REUSED:-0}" -eq 1 ]]; then
+  offer_resend "${CANDS[0]}"
+  exit $?
+fi
 
 declare -A OVERSIZE_BY_CHAT
 IFS="," read -r -a id_arr <<< "$IDS"

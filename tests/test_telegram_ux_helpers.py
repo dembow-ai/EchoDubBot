@@ -480,7 +480,7 @@ class PlaylistReviewTests(unittest.TestCase):
             source="spotify", kind="playlist", title="Mix", url="u", tracks=[track]
         )
         text, keyboard, chosen = bot.build_playlist_review("a" * 12, playlist)
-        self.assertIn("Source: Artist — Song", text)
+        self.assertIn("Source: Artist - Song", text)
         self.assertEqual(chosen, track)
         buttons = keyboard.inline_keyboard
         self.assertEqual(len(buttons), 4)

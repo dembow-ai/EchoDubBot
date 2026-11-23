@@ -118,3 +118,44 @@ How do you want them delivered?
 - **Zip + croc** creates one zip (or sends a single track as-is), uploads it with `croc store`, and returns the browser link and CLI token.
 - **Telegram** sends the tracks individually with the normal metadata card and buttons. Any file over 49 MB falls back to the existing per-file croc offer.
 - Delivery manifests live under `/root/bots/echodubbot/playlist_deliveries/` and expire after 48 hours.
+
+
+## Dedicated Boxd croc worker
+
+Croc uploads run on a separate Boxd machine named `echodub-croc`, not on the Telegram bot host. The bot posts the file to the worker's private HTTPS endpoint; the worker runs `croc store` and returns the link.
+
+Bot settings:
+
+```text
+ECHO_DUB_CROC_WORKER_URL=https://echodub-croc.echodub-croc.nyc.boxd.sh
+ECHO_DUB_CROC_WORKER_SECRET=<64 hex chars>
+ECHO_DUB_CROC_WORKER_TIMEOUT=1800
+ECHO_DUB_CROC_WORKER_FALLBACK=1
+```
+
+Worker files:
+
+- `scripts/vps-music/echodub-croc-worker.py`
+- `scripts/vps-music/echodub-croc-worker.service`
+- `/etc/echodub-croc-worker.env` with `ECHO_DUB_CROC_WORKER_SECRET`
+
+The worker endpoint is `POST /store` with `X-Croc-Secret`, `X-Croc-Token`, and the raw file body. It rejects files over 1 GB and removes the temporary copy after a successful upload. If the worker is unavailable, the bot falls back to local `croc store` unless `ECHO_DUB_CROC_WORKER_FALLBACK=0`.
+
+If the bot restarts during an upload, pending offers are marked failed at startup so the user can tap again.
+
+## Re-downloading an existing track
+
+When the downloader reports success but creates no new file, the bot searches the library for the existing track. Leading track numbers are ignored (`04. Joutro Mundo - Morena.flac` matches `Joutro Mundo - Morena`).
+
+Instead of failing, it now posts:
+
+```text
+♻️ Already downloaded
+Joutro Mundo - Morena
+
+Want me to send it again?
+
+[📱 Send to chat] [🔐 Upload via croc]
+```
+
+The Telegram button is hidden for files over 49 MB; those only get the croc action.

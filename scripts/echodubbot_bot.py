@@ -112,6 +112,10 @@ CROC_LOG_DIR = os.getenv("ECHO_DUB_CROC_LOG_DIR", "/srv/music/logs").strip()
 CROC_TMP_DIR = os.getenv("ECHO_DUB_CROC_TMP_DIR", "/srv/music/croc_tmp").strip()
 CROC_UPLOAD_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_UPLOAD_TIMEOUT", "3600"))
 TELEGRAM_DELIVERY_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_TELEGRAM_DELIVERY_TIMEOUT", "7200"))
+CROC_WORKER_URL = os.getenv("ECHO_DUB_CROC_WORKER_URL", "").strip().rstrip("/")
+CROC_WORKER_SECRET = os.getenv("ECHO_DUB_CROC_WORKER_SECRET", "").strip()
+CROC_WORKER_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_WORKER_TIMEOUT", "1800"))
+CROC_WORKER_FALLBACK = os.getenv("ECHO_DUB_CROC_WORKER_FALLBACK", "1") == "1"
 PLAYLIST_DELIVERY_DIR = os.getenv(
     "ECHO_DUB_PLAYLIST_DELIVERY_DIR", "/root/bots/echodubbot/playlist_deliveries"
 ).strip()
@@ -711,7 +715,7 @@ def register_orpheus_candidate_picks(
         if not url:
             continue
         arts, title = candidate_artist_title(row)
-        display = f"{arts} — {title}".strip(" —")
+        display = f"{arts} - {title}".strip(" -")
         token = secrets.token_urlsafe(8)
         _ORPHEUS_PICK_BY_TOKEN[token] = {
             "url": url,
@@ -792,7 +796,7 @@ def format_orpheus_candidates_reply(
                 arts, track = candidate_artist_title(row)
                 year = row.get("year") or ""
                 year_bit = f" ({year})" if year else ""
-                lines.append(f"  {i}. {arts} — {track}{year_bit}")
+                lines.append(f"  {i}. {arts} - {track}{year_bit}")
                 url = row.get("url") or ""
                 if url:
                     lines.append(f"     {url}")
@@ -3029,9 +3033,9 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     service = (winner.get("service") or "orpheus").strip().capitalize()
     display = (
-        f"{', '.join(winner.get('artists') or [winner.get('artist') or ''])} — "
+        f"{', '.join(winner.get('artists') or [winner.get('artist') or ''])} - "
         f"{winner.get('title') or track_or_album}"
-    ).strip(" —")
+    ).strip(" -")
     job_title = display or (f"{artist} - {track_or_album}" if artist else track_or_album)
     if service:
         job_title = f"{service}: {job_title}"
@@ -3812,7 +3816,7 @@ def _candidate_labels(track: playlist_converter.Track) -> list[str]:
     for candidate in track.candidates[:4]:
         title = str(candidate.get("title") or "Unknown")
         artist = str(candidate.get("artist") or "")
-        label = f"{title} — {artist}" if titles.count(title) > 1 and artist else title
+        label = f"{title} - {artist}" if titles.count(title) > 1 and artist else title
         pending.append((label, str(candidate.get("service") or "")))
     labels = []
     for label, service in pending:
@@ -3832,7 +3836,7 @@ def build_playlist_review(
     total = len(pending)
     text = (
         f"🔎 Review {total} uncertain track{'s' if total != 1 else ''}\n"
-        f"Source: {track.artist} — {track.title}\n"
+        f"Source: {track.artist} - {track.title}\n"
         "Pick the closest Qobuz match:"
     )
     labels = _candidate_labels(track)
@@ -4044,7 +4048,7 @@ async def queue_playlist_download(
         {
             "service": track.target_service,
             "url": track.target_url,
-            "title": f"{track.artist} — {track.title}",
+            "title": f"{track.artist} - {track.title}",
             "position": track.position,
         }
         for track in sorted(matched, key=lambda item: item.position)
@@ -4159,6 +4163,94 @@ def load_playlist_delivery(token: str) -> dict | None:
     return payload
 
 
+async def _croc_store_file(file_path: str, token: str) -> tuple[str, str, str]:
+    """Upload through the Boxd croc worker, then fall back to local croc."""
+    if CROC_WORKER_URL:
+        if not CROC_WORKER_SECRET:
+            return "", "", "croc worker secret is not configured"
+        proc = await asyncio.create_subprocess_exec(
+            "curl",
+            "-sS",
+            "--max-time",
+            str(CROC_WORKER_TIMEOUT_SEC),
+            "-X",
+            "POST",
+            "-H",
+            f"X-Croc-Secret: {CROC_WORKER_SECRET}",
+            "-H",
+            f"X-Croc-Token: {token}",
+            "-H",
+            "Content-Type: application/octet-stream",
+            "--data-binary",
+            f"@{file_path}",
+            f"{CROC_WORKER_URL}/store",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=CROC_WORKER_TIMEOUT_SEC + 60
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return "", "", "croc worker timed out"
+        body = stdout.decode("utf-8", errors="replace").strip()
+        detail = stderr.decode("utf-8", errors="replace").strip()
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = {}
+        if proc.returncode == 0 and data.get("ok"):
+            browser = str(data.get("browser") or "")
+            cli = str(data.get("cli") or "")
+            if browser and cli:
+                return browser, cli, ""
+        error = str(data.get("error") or detail or body or "croc worker failed")
+        if not CROC_WORKER_FALLBACK:
+            return "", "", error[:500]
+        print(f"croc worker failed, falling back locally: {error[:200]}", flush=True)
+
+    log_dir = CROC_LOG_DIR
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    log_path = os.path.join(log_dir, f"croc-store-{token}.log")
+    try:
+        with open(log_path, "wb") as log_handle:
+            proc = await asyncio.create_subprocess_exec(
+                CROC_BIN,
+                "--yes",
+                "--ignore-stdin",
+                "store",
+                "--downloads",
+                "3",
+                "--expiration",
+                "1d",
+                file_path,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=CROC_UPLOAD_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+            await proc.wait()
+        except ProcessLookupError:
+            pass
+        return "", "", "croc upload timed out"
+    except OSError as exc:
+        return "", "", type(exc).__name__
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            output = handle.read()
+    except OSError:
+        output = ""
+    browser, stored_token = _croc_store_links(output)
+    if proc.returncode != 0 or not browser or not stored_token:
+        return "", "", "croc upload failed"
+    return browser, stored_token, ""
+
+
 async def deliver_playlist_croc(status, delivery: dict) -> None:
     files = delivery.get("files") or []
     token = str(delivery.get("token") or secrets.token_hex(6))
@@ -4189,44 +4281,10 @@ async def deliver_playlist_croc(status, delivery: dict) -> None:
     await status.edit_text(
         f"🔐 Encrypting and uploading {total / 1048576:.1f} MB to croc…"
     )
-    log_dir = CROC_LOG_DIR
-    os.makedirs(log_dir, mode=0o700, exist_ok=True)
-    log_path = os.path.join(log_dir, f"croc-playlist-{token}.log")
-    try:
-        with open(log_path, "wb") as log_handle:
-            proc = await asyncio.create_subprocess_exec(
-                CROC_BIN,
-                "--yes",
-                "--ignore-stdin",
-                "store",
-                "--downloads",
-                "3",
-                "--expiration",
-                "1d",
-                send_path,
-                stdout=log_handle,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=CROC_UPLOAD_TIMEOUT_SEC)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                await status.edit_text("❌ Croc upload timed out.")
-                return
-    except OSError as exc:
-        await status.edit_text(f"❌ Croc upload failed.\n{type(exc).__name__}")
-        return
-
-    try:
-        with open(log_path, encoding="utf-8", errors="replace") as handle:
-            output = handle.read()
-    except OSError:
-        output = ""
-    browser, stored_token = _croc_store_links(output)
-    if proc.returncode != 0 or not browser:
+    browser, stored_token, error = await _croc_store_file(send_path, token)
+    if error or not browser:
         await status.edit_text(
-            "❌ Croc upload failed. The encrypted file is still on the server."
+            f"❌ Croc upload failed.\n{error[:300] or 'unknown error'}"
         )
         return
 
@@ -4434,7 +4492,7 @@ async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _croc_file_allowed(file_path):
         await q.answer("The file is no longer available.", show_alert=True)
         return
-    if not os.access(CROC_BIN, os.X_OK):
+    if not CROC_WORKER_URL and not os.access(CROC_BIN, os.X_OK):
         await q.answer("croc is not installed on the server.", show_alert=True)
         return
 
@@ -4447,46 +4505,13 @@ async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    log_dir = CROC_LOG_DIR
-    os.makedirs(log_dir, exist_ok=True)
-    log_path = os.path.join(log_dir, f"croc-store-{token}.log")
-    args = [
-        CROC_BIN,
-        "--yes",
-        "--ignore-stdin",
-        "store",
-        "--downloads",
-        "3",
-        "--expiration",
-        "1d",
-        file_path,
-    ]
-    with open(log_path, "wb") as log_handle:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-    try:
-        returncode = await asyncio.wait_for(proc.wait(), timeout=CROC_UPLOAD_TIMEOUT_SEC)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        returncode = 1
-
-    try:
-        with open(log_path, encoding="utf-8", errors="replace") as handle:
-            log_text = handle.read()
-    except OSError:
-        log_text = ""
-    browser, stored_token = _croc_store_links(log_text)
-    if returncode != 0 or not browser or not stored_token:
+    browser, stored_token, error = await _croc_store_file(file_path, token)
+    if error or not browser or not stored_token:
         offer["status"] = "failed"
         save_croc_offer(offer)
-        await status.edit_text("❌ croc upload failed. The file is still on the server.")
+        await status.edit_text(
+            f"❌ croc upload failed.\n{error[:300] or 'unknown error'}"
+        )
         return
 
     offer["status"] = "complete"
