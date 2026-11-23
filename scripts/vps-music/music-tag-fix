@@ -5,6 +5,7 @@ Telegram audio previews and local/croc copies read the file's embedded tags.
 Downloaders usually populate them, but skipped or hand-copied files may not.
 This is intentionally conservative: it keeps existing tags and only fills
 missing title/artist/album/track/date values from `Artist - Title.ext`.
+Missing label, catalog number, and genre are looked up on MusicBrainz.
 """
 from __future__ import annotations
 
@@ -15,9 +16,20 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".wav"}
+MB_ENABLED = os.environ.get("ECHO_DUB_MUSICBRAINZ", "1") not in {"0", "false", "no"}
+MB_CACHE_PATH = Path(
+    os.environ.get("ECHO_DUB_MUSICBRAINZ_CACHE", "/tmp/echodub-musicbrainz-cache.json")
+)
+MB_USER_AGENT = "EchoDubBot/1.0 (https://github.com/dembow-ai/EchoDubBot)"
+_MB_LAST = 0.0
+_MB_CACHE: dict[str, dict] | None = None
 
 
 def _probe(path: Path) -> dict[str, str]:
@@ -69,20 +81,148 @@ def _pick(existing: str, parsed: str) -> str:
     return existing
 
 
+def _load_mb_cache() -> dict[str, dict]:
+    global _MB_CACHE
+    if _MB_CACHE is not None:
+        return _MB_CACHE
+    try:
+        _MB_CACHE = json.loads(MB_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _MB_CACHE = {}
+    return _MB_CACHE
+
+
+def _save_mb_cache(cache: dict[str, dict]) -> None:
+    try:
+        MB_CACHE_PATH.write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _mb_get(path: str, params: dict[str, str]) -> dict:
+    global _MB_LAST
+    if not MB_ENABLED:
+        return {}
+    wait = 1.1 - (time.monotonic() - _MB_LAST)
+    if wait > 0:
+        time.sleep(wait)
+    _MB_LAST = time.monotonic()
+    url = f"https://musicbrainz.org/ws/2/{path}?{urllib.parse.urlencode(params)}"
+    request = urllib.request.Request(url, headers={"User-Agent": MB_USER_AGENT})
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except urllib.error.HTTPError as exc:
+            if attempt == 0 and exc.code in {429, 503}:
+                try:
+                    wait = float(exc.headers.get("Retry-After") or 2)
+                except (TypeError, ValueError):
+                    wait = 2
+                time.sleep(min(max(wait, 1), 5))
+                continue
+            return {}
+        except (OSError, ValueError):
+            return {}
+    return {}
+
+
+def _enrich_musicbrainz(album: str, artist: str) -> dict[str, str]:
+    """Look up label and genre for an album, with a small local cache."""
+    if not MB_ENABLED or not album or not artist:
+        return {}
+    key = f"{_normalise(album)}|{_normalise(artist)}"
+    cache = _load_mb_cache()
+    cached = cache.get(key)
+    if isinstance(cached, dict):
+        if time.time() - float(cached.get("ts") or 0) < 7 * 86400:
+            return dict(cached.get("value") or {})
+
+    result = _mb_get(
+        "release/",
+        {
+            "query": f'release:"{album}" AND artist:"{artist}"',
+            "fmt": "json",
+            "limit": "5",
+        },
+    )
+    releases = result.get("releases") or []
+    chosen = None
+    wanted_artist = _normalise(artist)
+    for release in releases:
+        credit = " ".join(
+            str(part.get("name") or "")
+            for part in release.get("artist-credit") or []
+        )
+        score = int(release.get("score") or 0)
+        if score >= 80 and (not credit or wanted_artist in _normalise(credit)):
+            chosen = release
+            break
+    if not chosen and releases:
+        chosen = releases[0]
+
+    value: dict[str, str] = {}
+    release_id = str((chosen or {}).get("id") or "")
+    if release_id:
+        detail = _mb_get(
+            f"release/{release_id}",
+            {"inc": "labels+genres", "fmt": "json"},
+        )
+        labels = []
+        catalogs = []
+        for info in detail.get("label-info") or []:
+            name = str((info.get("label") or {}).get("name") or "").strip()
+            if name and name not in labels:
+                labels.append(name)
+            catalog = str(info.get("catalog-number") or "").strip()
+            if catalog and catalog not in catalogs:
+                catalogs.append(catalog)
+        genres = [
+            str(item.get("name") or "").strip()
+            for item in detail.get("genres") or []
+            if item.get("name")
+        ]
+        if labels:
+            value["label"] = ", ".join(labels)
+        if catalogs:
+            value["catalognumber"] = ", ".join(catalogs)
+        if genres:
+            value["genre"] = ", ".join(genres[:3])
+
+    cache[key] = {"ts": time.time(), "value": value}
+    _save_mb_cache(cache)
+    return value
+
+
 def _tags(path: Path) -> dict[str, str]:
     current = _probe(path)
     parsed_artist, parsed_title = _from_filename(path)
-    title = _pick(current.get("title") or "", parsed_title)
+    if parsed_artist:
+        title = _pick(current.get("title") or "", parsed_title)
+    else:
+        title = current.get("title") or parsed_title
     artist = _pick(current.get("artist") or "", parsed_artist)
     album = current.get("album") or ""
     track = current.get("track") or ""
     date = current.get("date") or current.get("year") or ""
+    label = current.get("label") or current.get("publisher") or ""
+    genre = current.get("genre") or ""
+    catalog = current.get("catalognumber") or ""
+    if (not label or not genre) and album and artist:
+        extra = _enrich_musicbrainz(album, artist)
+        label = label or extra.get("label", "")
+        genre = genre or extra.get("genre", "")
+        catalog = catalog or extra.get("catalognumber", "")
     return {
         "title": title,
         "artist": artist,
         "album": album,
         "track": track,
         "date": date,
+        "label": label,
+        "genre": genre,
+        "catalognumber": catalog,
     }
 
 
@@ -116,7 +256,7 @@ def _write(path: Path, tags: dict[str, str]) -> bool:
         ]
         if suffix == ".mp3":
             cmd += ["-id3v2_version", "3", "-write_id3v1", "1"]
-        for key in ("title", "artist", "album", "track", "date"):
+        for key in ("title", "artist", "album", "track", "date", "label", "genre", "catalognumber"):
             value = tags.get(key) or ""
             if value:
                 cmd += ["-metadata", f"{key}={value}"]
