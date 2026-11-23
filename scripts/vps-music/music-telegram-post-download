@@ -371,20 +371,21 @@ has_embedded_cover() {
 
 # Put the artwork inside the delivered container when the downloader left it external.
 ensure_embedded_cover() {
-  local f="$1" ext tmp
-  [[ -n "$COVER" && -f "$COVER" ]] || return 0
+  local f="$1" ext tmp cover=""
   has_embedded_cover "$f" && return 0
+  cover="$(pick_cover "$(dirname "$f")" || true)"
+  [[ -n "$cover" && -f "$cover" ]] || return 0
   ext="${f##*.}"
   tmp="${f%.*}.cover.tmp.${ext}"
   case "${ext,,}" in
     flac)
-      ffmpeg -y -v error -i "$f" -i "$COVER" -map 0:a -map 1:v \
+      ffmpeg -y -v error -i "$f" -i "$cover" -map 0:a -map 1:v \
         -c:a copy -c:v mjpeg -disposition:v attached_pic \
         -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" \
         "$tmp" 2>/dev/null && mv -f "$tmp" "$f"
       ;;
     mp3|m4a|aac|ogg|opus)
-      ffmpeg -y -v error -i "$f" -i "$COVER" -map 0:a -map 1:v \
+      ffmpeg -y -v error -i "$f" -i "$cover" -map 0:a -map 1:v \
         -c:a copy -c:v mjpeg -disposition:v attached_pic \
         -id3v2_version 3 -metadata:s:v title="Album cover" \
         -metadata:s:v comment="Cover (front)" "$tmp" 2>/dev/null && mv -f "$tmp" "$f"
@@ -393,13 +394,25 @@ ensure_embedded_cover() {
   rm -f "$tmp" 2>/dev/null || true
 }
 
-make_thumb() {
-  [[ -n "$COVER" && -f "$COVER" ]] || return 0
-  local out
+make_thumb_for_file() {
+  local f="$1" out src=""
   out="$(mktemp /tmp/echodub-thumb.XXXXXX.jpg)"
-  if ffmpeg -y -v error -i "$COVER" \
+  if has_embedded_cover "$f"; then
+    src="$f"
+  else
+    src="$(pick_cover "$(dirname "$f")" || true)"
+  fi
+  [[ -n "$src" && -f "$src" ]] || { rm -f "$out" 2>/dev/null || true; return 0; }
+  if [[ "$src" == "$f" ]]; then
+    ffmpeg -y -v error -i "$f" -map 0:v:0 -frames:v 1 \
       -vf "scale=320:320:force_original_aspect_ratio=decrease" \
-      -frames:v 1 -q:v 5 "$out" 2>/dev/null && [[ -s "$out" ]]; then
+      -q:v 5 "$out" 2>/dev/null
+  else
+    ffmpeg -y -v error -i "$src" -frames:v 1 \
+      -vf "scale=320:320:force_original_aspect_ratio=decrease" \
+      -q:v 5 "$out" 2>/dev/null
+  fi
+  if [[ -s "$out" ]]; then
     printf "%s" "$out"
   else
     rm -f "$out" 2>/dev/null || true
@@ -612,6 +625,13 @@ send_for_chat() {
   summary="$(printf '%s\n' "$meta_text" | sed -n '1p')"
   [[ -n "$summary" ]] || summary="$base"
 
+  local file_artist="" file_title=""
+  file_artist="$(meta "$file" artist)"
+  file_title="$(meta "$file" title)"
+  [[ -z "$file_artist" ]] && file_artist="$(meta "$file" ARTIST)"
+  [[ -z "$file_title" ]] && file_title="$(meta "$file" TITLE)"
+  file_artist="${file_artist//;/, }"
+
   local token manifest
   token="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(6))')"
   manifest="$DL_MEDIA_DIR/${token}.json"
@@ -627,7 +647,7 @@ send_for_chat() {
   kb="$(printf '{"inline_keyboard":[[{"text":"View Metadata","callback_data":"dlm:%s:m"},{"text":"View Spectrogram","callback_data":"dlm:%s:s"}]]}' "$token" "$token")"
 
   local thumb=""
-  thumb="$(make_thumb || true)"
+  thumb="$(make_thumb_for_file "$file" || true)"
 
   local endpoint="sendDocument"
   local lower="${file,,}"
@@ -641,8 +661,8 @@ send_for_chat() {
   if [[ "$endpoint" == "sendAudio" ]]; then
     args+=(
       -F "audio=@${upload_file};filename=${form_base}"
-      -F "title=${title:-$base}"
-      -F "performer=${artist:-Unknown artist}"
+      --form-string "title=${file_title:-$base}"
+      --form-string "performer=${file_artist:-Unknown artist}"
     )
   else
     args+=(-F "document=@${upload_file};filename=${form_base}")
