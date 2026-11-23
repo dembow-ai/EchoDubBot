@@ -4274,6 +4274,11 @@ async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     offer["stored_link"] = browser
     offer["stored_token"] = stored_token
     save_croc_offer(offer)
+    if offer.get("temp_zip"):
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
     await status.edit_text(
         "🔐 Encrypted croc link ready\n"
         f"{offer.get('base')} · {int(offer.get('size') or 0) / 1048576:.1f} MB\n\n"

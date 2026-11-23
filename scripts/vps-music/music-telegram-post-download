@@ -412,37 +412,77 @@ PY
 }
 
 offer_croc() {
-  local id="$1" file="$2" base="$3" size="$4"
+  local id="$1"; shift
+  local -a files=("$@")
+  local count=${#files[@]}
+  [[ "$count" -gt 0 ]] || return 1
   local dir="/root/bots/echodubbot/croc_offers"
-  local token mb payload
-  mkdir -p "$dir"
-  chmod 700 "$dir" 2>/dev/null || true
+  local zip_dir="/srv/music/croc_tmp"
+  local token total mb base send_path temp_zip=0
+  mkdir -p "$dir" "$zip_dir"
+  chmod 700 "$dir" "$zip_dir" 2>/dev/null || true
   find "$dir" -type f -name '*.json' -mmin +2880 -delete 2>/dev/null || true
+  find "$zip_dir" -type f -mmin +2880 -delete 2>/dev/null || true
   token="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(6))')"
-  mb="$(awk -v b="$size" 'BEGIN { printf "%.1f", b/1048576 }')"
-  OFFER_PATH="$dir/${token}.json" OFFER_TOKEN="$token" OFFER_FILE="$file" \
-  OFFER_BASE="$base" OFFER_SIZE="$size" OFFER_CHAT="$id" \
-  OFFER_USER="${ECHO_DUB_REQUESTER_USER_ID:-}" \
+
+  total=0
+  for f in "${files[@]}"; do
+    [[ -f "$f" ]] && total=$((total + $(stat -c%s "$f" 2>/dev/null || echo 0)))
+  done
+  [[ "$total" -gt 0 ]] || return 1
+  mb="$(awk -v b="$total" 'BEGIN { printf "%.1f", b/1048576 }')"
+
+  if [[ "$count" -eq 1 ]]; then
+    send_path="${files[0]}"
+    base="$(basename "$send_path")"
+  else
+    base="$(printf "%s" "${JOB_TITLE:-EchoDub playlist}" | tr '/:' '--').zip"
+    send_path="$zip_dir/${token}-${base}"
+    /usr/bin/python3 - "$send_path" "${files[@]}" <<'PY'
+import os, sys, zipfile
+out = sys.argv[1]
+paths = sys.argv[2:]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as zf:
+    for i, path in enumerate(paths, 1):
+        arc = f"{i:02d} - {os.path.basename(path)}"
+        zf.write(path, arcname=arc)
+PY
+    temp_zip=1
+  fi
+
+  OFFER_PATH="$dir/${token}.json" OFFER_TOKEN="$token" OFFER_FILE="$send_path" \
+  OFFER_FILES="$(printf '%s\n' "${files[@]}")" OFFER_BASE="$base" \
+  OFFER_SIZE="$total" OFFER_CHAT="$id" OFFER_COUNT="$count" \
+  OFFER_TEMP_ZIP="$temp_zip" OFFER_USER="${ECHO_DUB_REQUESTER_USER_ID:-}" \
   /usr/bin/python3 - <<'PY'
 import json, os
 from pathlib import Path
 p = Path(os.environ["OFFER_PATH"])
+files = [line for line in os.environ.get("OFFER_FILES", "").splitlines() if line]
 p.write_text(json.dumps({
     "token": os.environ["OFFER_TOKEN"],
     "file": os.environ["OFFER_FILE"],
+    "files": files,
     "base": os.environ["OFFER_BASE"],
     "size": int(os.environ["OFFER_SIZE"]),
+    "count": int(os.environ["OFFER_COUNT"]),
+    "temp_zip": os.environ["OFFER_TEMP_ZIP"] == "1",
     "chat_id": os.environ["OFFER_CHAT"],
     "requester_id": os.environ.get("OFFER_USER", ""),
 }))
 p.chmod(0o600)
+count = int(os.environ["OFFER_COUNT"])
+if count == 1:
+    detail = f"{os.environ['OFFER_BASE']} is {float(os.environ['OFFER_SIZE'])/1048576:.1f} MB."
+else:
+    detail = f"{count} files totaling {float(os.environ['OFFER_SIZE'])/1048576:.1f} MB."
 payload = {
     "chat_id": os.environ["OFFER_CHAT"],
     "text": (
-        f"⚠️ {os.environ['OFFER_BASE']} is {float(os.environ['OFFER_SIZE'])/1048576:.1f} MB.\n"
+        f"⚠️ {detail}\n"
         "Telegram's bot upload limit is 49 MB.\n\n"
-        "I can upload an encrypted copy to croc and send you a download link.\n"
-        "The link expires in 24 hours."
+        + ("I can zip them and upload one encrypted copy to croc, then send you a download link.\n" if count > 1 else "I can upload an encrypted copy to croc and send you a download link.\n")
+        + "The link expires in 24 hours."
     ),
     "reply_markup": {
         "inline_keyboard": [[
@@ -456,11 +496,12 @@ PY
   if curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
       -H "Content-Type: application/json" \
       --data-binary "@${dir}/${token}.json.tg.json" >/dev/null; then
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: croc offer=$token size=$size file=$base"
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: croc offer=$token count=$count size=$total file=$base zip=$temp_zip"
   else
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: croc offer send failed token=$token"
   fi
   rm -f "$dir/${token}.json.tg.json" 2>/dev/null || true
+  return 0
 }
 
 send_for_chat() {
@@ -471,7 +512,8 @@ send_for_chat() {
   if [[ "$size" -gt "$MAX_DOC" || "$size" -le 0 ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: file too large or empty chat=$id file=$base"
     if [[ "$size" -gt "$MAX_DOC" ]]; then
-      offer_croc "$id" "$file" "$base" "$size"
+      OVERSIZE_BY_CHAT["$id"]+="${file}"$'
+'
     fi
     return 1
   fi
@@ -547,8 +589,10 @@ send_for_chat() {
   return "$rc"
 }
 
+declare -A OVERSIZE_BY_CHAT
 IFS="," read -r -a id_arr <<< "$IDS"
 SENT=0
+OFFERED=0
 for idx in "${!CANDS[@]}"; do
   track="${CANDS[$idx]}"
   tbase=$(basename "$track")
@@ -568,6 +612,13 @@ for idx in "${!CANDS[@]}"; do
   fi
 done
 
-echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: delivered ${SENT} file(s) (first=${BASE}; strict=${strict})"
-[[ "$SENT" -gt 0 ]] || exit 3
+for offer_chat in "${!OVERSIZE_BY_CHAT[@]}"; do
+  mapfile -t offer_files < <(printf "%s" "${OVERSIZE_BY_CHAT[$offer_chat]}" | sed '/^$/d')
+  if offer_croc "$offer_chat" "${offer_files[@]}"; then
+    OFFERED=$((OFFERED + 1))
+  fi
+done
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: delivered ${SENT} file(s), croc offers ${OFFERED} (first=${BASE}; strict=${strict})"
+[[ "$SENT" -gt 0 || "$OFFERED" -gt 0 ]] || exit 3
 exit 0

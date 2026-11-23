@@ -18,8 +18,11 @@ Telegram Bot API uploads stop at about **50 MB**. When a lossless file is larger
    [🔐 Send via croc] [Not now]
    ```
 5. Tapping **Send via croc** runs `croc store` on the server.
+   - A single oversized file is uploaded as-is.
+   - Two or more oversized files from the same job are collected into one `.zip` first.
+   - The temporary zip is removed after a successful upload.
 6. The message is replaced with:
-   - a `https://getcroc.com/s/...#v1...` browser link
+   - a `https://getcroc.com/s/...#v1...` browser link (the file, or one zip containing the batch)
    - a `croc-store-v1...` CLI token
    - the file size and 24-hour/3-download limit
 
