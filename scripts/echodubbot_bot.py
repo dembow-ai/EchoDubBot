@@ -3892,6 +3892,26 @@ def _candidate_labels(track: playlist_converter.Track) -> list[str]:
     return labels
 
 
+BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _background_done(task: asyncio.Task) -> None:
+    BACKGROUND_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc:
+        print(f"background task failed: {type(exc).__name__}", flush=True)
+
+
+def spawn_background(coro):
+    """Keep a strong reference so asyncio does not garbage-collect the task."""
+    task = asyncio.create_task(coro)
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_background_done)
+    return task
+
+
 def build_playlist_review(
     token: str, playlist: playlist_converter.Playlist
 ) -> tuple[str, InlineKeyboardMarkup | None, playlist_converter.Track | None]:
@@ -4050,7 +4070,7 @@ async def queue_playlist_link(
         except Exception as exc:
             await safe_edit(status, f"❌ Playlist failed.\n{type(exc).__name__}")
 
-    asyncio.create_task(guarded())
+    spawn_background(guarded())
     return 0
 
 
@@ -4703,7 +4723,7 @@ async def on_download_media_callback(update: Update, context: ContextTypes.DEFAU
         spek_path = ""
     if proc is None or proc.returncode != 0 or not spek_path or not os.path.isfile(spek_path):
         note = await q.message.reply_text("Could not generate the spectrogram.")
-        asyncio.create_task(_delete_message_later(note, 10))
+        spawn_background(_delete_message_later(note, 10))
         return
     try:
         with open(spek_path, "rb") as photo:
@@ -4711,10 +4731,10 @@ async def on_download_media_callback(update: Update, context: ContextTypes.DEFAU
                 photo=photo,
                 caption=f"Spectrogram - {base}\nDisappears in 60 seconds.",
             )
-        asyncio.create_task(_delete_message_later(sent, 60))
+        spawn_background(_delete_message_later(sent, 60))
     except Exception:
         note = await q.message.reply_text("Could not send the spectrogram.")
-        asyncio.create_task(_delete_message_later(note, 10))
+        spawn_background(_delete_message_later(note, 10))
     finally:
         try:
             os.remove(spek_path)
