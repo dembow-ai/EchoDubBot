@@ -148,7 +148,16 @@ def _spotify(url: str) -> Playlist:
     if not marker:
         raise ValueError("Spotify embed data was not found")
     data = json.loads(marker.group(1))
-    entity = data["props"]["pageProps"]["state"]["data"]["entity"]
+    try:
+        entity = data["props"]["pageProps"]["state"]["data"]["entity"]
+    except (KeyError, TypeError):
+        raise ValueError(
+            "Spotify did not expose this playlist. It may be private, "
+            "region-blocked, deleted, or the link may be invalid. "
+            "Make the playlist public and resend it."
+        ) from None
+    if not isinstance(entity, dict):
+        raise ValueError("Spotify returned no playlist data for this link.")
     tracks = []
     for index, item in enumerate(entity.get("trackList") or [], 1):
         if not isinstance(item, dict):

@@ -3934,7 +3934,8 @@ async def queue_playlist_link(
                 playlist_converter.analyze, url, progress
             )
         except Exception as exc:
-            await status.edit_text(f"❌ Playlist read failed.\n{type(exc).__name__}")
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            await status.edit_text(f"❌ Playlist read failed.\n{detail[:300]}")
             return
         chat_id = update.effective_chat.id if update.effective_chat else ""
         requester = update.effective_user.id if update.effective_user else ""
