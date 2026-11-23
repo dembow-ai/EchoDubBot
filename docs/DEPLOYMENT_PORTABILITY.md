@@ -27,6 +27,7 @@ The code itself is portable. The hard parts are **persistent credentials, persis
 - Python 3.12 in `/root/bots/echodubbot/.venv`
 - `ffmpeg` and `ffprobe`
 - `spek-cli` at `/usr/local/bin/spek-cli` (spectrogram)
+- `croc` v11+ at `/usr/local/bin/croc` (oversized-file delivery)
 - `/usr/local/bin/music-*` helpers:
   - `music-orpheus-dl`
   - `music-streamrip-dl`
@@ -55,6 +56,7 @@ The code itself is portable. The hard parts are **persistent credentials, persis
 | `/root/bots/echodubbot/spek_prefs.json` | Spectrogram settings |
 | `/root/bots/echodubbot/dl_media/` | Final-message metadata/spectrogram manifests |
 | `/root/bots/echodubbot/playlist_sessions/` | Playlist matches and download manifests |
+| `/root/bots/echodubbot/croc_offers/` | Pending oversized-file transfer offers |
 | `/root/bots/echodubbot/playlist_cache.sqlite3` | 30-day playlist match cache |
 | `/root/apps/orpheusdl/config/loginstorage.bin` | Orpheus Tidal/Qobuz sessions |
 | `/root/.config/streamrip/config.toml` | Qobuz credentials and download settings |
@@ -93,6 +95,7 @@ This is the closest to a one-to-one migration.
    ```bash
    sudo apt update
    sudo apt install -y python3.12 python3.12-venv ffmpeg git curl
+   sudo bash scripts/vps-music/install-croc-cli.sh
    ```
 3. Recreate `/root/bots/echodubbot`, `/root/apps/orpheusdl`, `/root/apps/streamrip`, `/srv/music`.
 4. Copy:
