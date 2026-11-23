@@ -328,12 +328,20 @@ def purchase_links(artist: str, title: str, *, limit: int = 4) -> list[dict]:
     """Return verified purchase/download pages for an otherwise undownloadable track."""
     links: list[dict] = []
     seen: set[str] = set()
+    seen_providers: set[str] = set()
 
     def add(provider: str, url: str) -> None:
         url = (url or "").strip()
-        if not url or url in seen or len(links) >= limit:
+        provider = (provider or "Purchase").strip()
+        if (
+            not url
+            or url in seen
+            or provider in seen_providers
+            or len(links) >= limit
+        ):
             return
         seen.add(url)
+        seen_providers.add(provider)
         links.append({"provider": provider, "url": url})
 
     for hit in itunes_search(artist, title):
@@ -371,7 +379,12 @@ def purchase_links(artist: str, title: str, *, limit: int = 4) -> list[dict]:
                         continue
                     url = (rel.get("url") or {}).get("resource", "")
                     host = urllib.parse.urlparse(url).netloc.lower()
-                    provider = "Bandcamp" if "bandcamp.com" in host else "Purchase"
+                    if "bandcamp.com" in host:
+                        provider = "Bandcamp"
+                    elif "music.apple.com" in host:
+                        provider = "Apple Music"
+                    else:
+                        provider = "Purchase"
                     add(provider, url)
 
     exa_key = os.getenv("EXA_API_KEY", "").strip()
