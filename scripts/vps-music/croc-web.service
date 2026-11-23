@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=boxd
 Group=boxd
-ExecStart=/opt/croc-web/croc-web --bind 0.0.0.0:9014 --store-dir /var/lib/croc-store --store-max-transfer 1GiB --store-quota 5GiB --store-min-free 1GiB --store-downloads 3 --store-max-expiration 2w --store-create-rate 60 --store-active-uploads 4 --store-upload-timeout 30m croc-files.echodub-croc.nyc.boxd.sh
+ExecStart=/opt/croc-web/croc-web --bind 127.0.0.1:9015 --store-dir /var/lib/croc-store --store-max-transfer 1GiB --store-quota 5GiB --store-min-free 1GiB --store-downloads 3 --store-max-expiration 2w --store-create-rate 60 --store-active-uploads 4 --store-upload-timeout 30m croc-files.echodub-croc.nyc.boxd.sh
 Restart=always
 RestartSec=3
 
