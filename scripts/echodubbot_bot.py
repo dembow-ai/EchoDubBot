@@ -112,6 +112,7 @@ CROC_LOG_DIR = os.getenv("ECHO_DUB_CROC_LOG_DIR", "/srv/music/logs").strip()
 CROC_TMP_DIR = os.getenv("ECHO_DUB_CROC_TMP_DIR", "/srv/music/croc_tmp").strip()
 CROC_UPLOAD_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_UPLOAD_TIMEOUT", "3600"))
 TELEGRAM_DELIVERY_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_TELEGRAM_DELIVERY_TIMEOUT", "7200"))
+TELEGRAM_MAX_DOC_BYTES = 49 * 1024 * 1024
 CROC_WORKER_URL = os.getenv("ECHO_DUB_CROC_WORKER_URL", "").strip().rstrip("/")
 CROC_WORKER_SECRET = os.getenv("ECHO_DUB_CROC_WORKER_SECRET", "").strip()
 CROC_WORKER_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_WORKER_TIMEOUT", "1800"))
@@ -4423,57 +4424,115 @@ async def deliver_playlist_croc(status, delivery: dict) -> None:
     await edit_or_send(status, body)
 
 
+def split_playlist_sizes(files: list[str]) -> tuple[list[str], list[str]]:
+    """Split a delivery into Telegram-sized files and croc-only files."""
+    small: list[str] = []
+    oversize: list[str] = []
+    for path in files:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        (oversize if size > TELEGRAM_MAX_DOC_BYTES else small).append(path)
+    return small, oversize
+
+
 async def deliver_playlist_telegram(status, delivery: dict) -> None:
     files = delivery.get("files") or []
+    small, oversize = split_playlist_sizes(files)
     token = str(delivery.get("token") or secrets.token_hex(6))
     marker = os.path.join(PLAYLIST_DELIVERY_DIR, f"{token}.marker")
     os.makedirs(PLAYLIST_DELIVERY_DIR, mode=0o700, exist_ok=True)
-    with open(marker, "w", encoding="utf-8"):
-        pass
-    await status.edit_text(f"📱 Sending {len(files)} tracks to Telegram…")
-    env = subprocess_env_for_orpheus_dl(
-        requester_chat_id=int(delivery["chat_id"])
-        if str(delivery.get("chat_id") or "").lstrip("-").isdigit()
-        else None
-    )
-    env["ECHO_DUB_TELEGRAM_CHAT_ID"] = str(delivery.get("chat_id") or "")
-    env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
-    env["ECHO_DUB_REQUESTER_USER_ID"] = str(delivery.get("requester_id") or "")
-    env["ECHO_DUB_FILE_MANIFEST"] = os.path.join(
-        PLAYLIST_DELIVERY_DIR, f"{token}.json"
-    )
-    env["ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE"] = "0"
-    env["SEND_DOWNLOAD_PREVIEW"] = "1"
-    proc = await asyncio.create_subprocess_exec(
-        "/usr/local/bin/music-telegram-post-download",
-        "orpheus",
-        "/srv/music",
-        marker,
-        str(delivery.get("title") or "EchoDub playlist"),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=TELEGRAM_DELIVERY_TIMEOUT_SEC)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        await status.edit_text("❌ Telegram delivery timed out.")
-        return
-    finally:
+
+    notice = None
+    if oversize:
+        lines = [
+            f"⚠️ {len(oversize)} track{'s' if len(oversize) != 1 else ''} "
+            f"over Telegram's 50 MB limit.",
+            "The rest will be sent here first; the over-limit "
+            f"track{'s' if len(oversize) != 1 else ''} will go via croc at the end.",
+            "",
+        ]
+        for path in oversize[:10]:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+            lines.append(f"• {os.path.basename(path)} — {size / 1048576:.1f} MB")
+        if len(oversize) > 10:
+            lines.append(f"• +{len(oversize) - 10} more")
         try:
-            os.remove(marker)
-        except OSError:
+            notice = await status.reply_text("\n".join(lines))
+        except Exception:
+            notice = None
+
+    if small:
+        with open(marker, "w", encoding="utf-8"):
             pass
-    if proc.returncode != 0:
-        detail = (stdout + stderr).decode("utf-8", errors="replace").strip()
-        await status.edit_text(
-            "❌ Telegram delivery failed."
-            + (f"\n{detail[-300:]}" if detail else "")
+        await status.edit_text(f"📱 Sending {len(small)} tracks to Telegram…")
+    else:
+        await status.edit_text("📱 No tracks fit Telegram's 50 MB limit.")
+
+    if small:
+        env = subprocess_env_for_orpheus_dl(
+            requester_chat_id=int(delivery["chat_id"])
+            if str(delivery.get("chat_id") or "").lstrip("-").isdigit()
+            else None
         )
-        return
-    await edit_or_send(status, f"✅ Sent {len(files)} tracks to Telegram.")
+        env["ECHO_DUB_TELEGRAM_CHAT_ID"] = str(delivery.get("chat_id") or "")
+        env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+        env["ECHO_DUB_REQUESTER_USER_ID"] = str(delivery.get("requester_id") or "")
+        env["ECHO_DUB_FILE_MANIFEST"] = os.path.join(
+            PLAYLIST_DELIVERY_DIR, f"{token}.json"
+        )
+        env["ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE"] = "0"
+        env["SEND_DOWNLOAD_PREVIEW"] = "1"
+        if oversize:
+            env["ECHO_DUB_SKIP_OVERSIZE"] = "1"
+        proc = await asyncio.create_subprocess_exec(
+            "/usr/local/bin/music-telegram-post-download",
+            "orpheus",
+            "/srv/music",
+            marker,
+            str(delivery.get("title") or "EchoDub playlist"),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=TELEGRAM_DELIVERY_TIMEOUT_SEC
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            await status.edit_text("❌ Telegram delivery timed out.")
+            return
+        finally:
+            try:
+                os.remove(marker)
+            except OSError:
+                pass
+        if proc.returncode != 0:
+            detail = (stdout + stderr).decode("utf-8", errors="replace").strip()
+            await status.edit_text(
+                "❌ Telegram delivery failed."
+                + (f"\n{detail[-300:]}" if detail else "")
+            )
+        else:
+            await edit_or_send(status, f"✅ Sent {len(small)} tracks to Telegram.")
+
+    if oversize:
+        croc_delivery = dict(delivery)
+        croc_delivery["files"] = oversize
+        croc_delivery["title"] = f"{delivery.get('title') or 'EchoDub playlist'} · over-limit"
+        await deliver_playlist_croc(notice or status, croc_delivery)
+        if notice is not None:
+            await edit_or_send(
+                status,
+                f"✅ Telegram: {len(small)} track{'s' if len(small) != 1 else ''} · "
+                f"croc: {len(oversize)} track{'s' if len(oversize) != 1 else ''}",
+            )
 
 
 async def on_playlist_delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):

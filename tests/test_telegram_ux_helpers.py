@@ -598,3 +598,14 @@ class BackgroundTaskTests(unittest.IsolatedAsyncioTestCase):
         await task
         await asyncio.sleep(0)
         self.assertNotIn(task, bot.BACKGROUND_TASKS)
+
+
+class PlaylistSizeSplitTests(unittest.TestCase):
+    def test_split_playlist_sizes_uses_telegram_limit(self):
+        bot = load_bot_module()
+        limit = bot.TELEGRAM_MAX_DOC_BYTES
+        sizes = {"small.flac": limit, "over.flac": limit + 1}
+        with mock.patch.object(bot.os.path, "getsize", side_effect=lambda path: sizes[path]):
+            small, over = bot.split_playlist_sizes(list(sizes))
+        self.assertEqual(small, ["small.flac"])
+        self.assertEqual(over, ["over.flac"])

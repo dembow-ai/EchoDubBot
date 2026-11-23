@@ -614,6 +614,10 @@ send_for_chat() {
   if [[ "$size" -gt "$MAX_DOC" || "$size" -le 0 ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: file too large or empty chat=$id file=$base"
     if [[ "$size" -gt "$MAX_DOC" ]]; then
+      if [[ "${ECHO_DUB_SKIP_OVERSIZE:-0}" == "1" ]]; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: oversize deferred to croc file=$base"
+        return 1
+      fi
       OVERSIZE_BY_CHAT["$id"]+="${file}"$'
 '
     fi
