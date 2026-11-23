@@ -190,6 +190,8 @@ If the bot restarts during an upload, pending offers are marked failed at startu
 
 When the downloader reports success but creates no new file, the bot searches the library for the existing track. Leading track numbers are ignored (`04. Joutro Mundo - Morena.flac` matches `Joutro Mundo - Morena`).
 
+Filenames containing commas are staged under a comma-free temporary path and the Telegram form filename replaces commas with spaces. curl's multipart parser otherwise treats `Robbie Doherty, Foley - Let The Bass.flac` as multiple files and returns `curl: (26) Failed to open/read local data`.
+
 Instead of failing, it now posts:
 
 ```text
