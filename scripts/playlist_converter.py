@@ -452,10 +452,17 @@ def _cache() -> sqlite3.Connection:
 
 
 def _cache_get(key: str) -> dict | None:
-    row = _cache().execute(
-        "SELECT payload, updated_at FROM matches_v3 WHERE key=?", (key,)
-    ).fetchone()
-    if not row or time.time() - int(row[1] or 0) > CACHE_TTL_SEC:
+    try:
+        row = _cache().execute(
+            "SELECT payload, updated_at FROM matches_v3 WHERE key=?", (key,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    try:
+        updated = int(row[1] or 0) if row else 0
+    except (TypeError, ValueError):
+        return None
+    if not row or time.time() - updated > CACHE_TTL_SEC:
         return None
     try:
         data = json.loads(row[0])
@@ -465,11 +472,14 @@ def _cache_get(key: str) -> dict | None:
 
 
 def _cache_put(key: str, match: dict) -> None:
-    _cache().execute(
-        "INSERT OR REPLACE INTO matches_v3 VALUES (?,?,?)",
-        (key, json.dumps(match), int(time.time())),
-    )
-    _cache().commit()
+    try:
+        _cache().execute(
+            "INSERT OR REPLACE INTO matches_v3 VALUES (?,?,?)",
+            (key, json.dumps(match), int(time.time())),
+        )
+        _cache().commit()
+    except sqlite3.Error:
+        pass
 
 
 def _musicbrainz_isrc(track: Track) -> tuple[str, str]:
@@ -869,7 +879,14 @@ def match_tracks(playlist: Playlist, on_progress=None) -> Playlist:
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {pool.submit(work, track): track for track in playlist.tracks}
         for future in as_completed(futures):
-            track, match = future.result()
+            try:
+                track, match = future.result()
+            except Exception:
+                track = futures[future]
+                track.match_status = "missing"
+                track.match_reason = "matcher error"
+                track.score = 0.0
+                continue
             track.match_status = match.get("status", "missing")
             track.match_reason = match.get("reason", "")
             track.score = float(match.get("score") or 0)
@@ -907,8 +924,11 @@ def apply_choice(playlist: Playlist, position: int, candidate_index: int) -> Tra
             track.qobuz_id = track.target_id
             track.qobuz_url = track.target_url
         track.score = float(candidate.get("score") or 0)
-        track.match_status = "matched" if track.qobuz_id else "uncertain"
-        track.match_reason = "user selected closest Qobuz match"
+        has_target = bool(
+            track.target_url and track.target_service in {"qobuz", "tidal", "deezer"}
+        )
+        track.match_status = "matched" if has_target else "uncertain"
+        track.match_reason = "user selected closest lossless match"
         return track
     return None
 

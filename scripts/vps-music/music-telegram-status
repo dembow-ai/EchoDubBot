@@ -18,13 +18,13 @@ TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 case "$ACTION" in
   edit)
     TEXT="${2:-Working…}"
-    curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
+    curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
       -d "chat_id=${CHAT_ID}" \
       -d "message_id=${MESSAGE_ID}" \
       --data-urlencode "text=${TEXT}" >/dev/null || true
     ;;
   delete)
-    curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/deleteMessage" \
+    curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TOKEN}/deleteMessage" \
       -d "chat_id=${CHAT_ID}" \
       -d "message_id=${MESSAGE_ID}" >/dev/null || true
     ;;

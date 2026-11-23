@@ -131,7 +131,7 @@ elif [[ "$strict" -eq 1 ]]; then
       REUSED=1
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: reusing existing $(basename "$existing")"
     else
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — no new .aiff after marker (conversion may have failed or not run)"
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode - no new .aiff after marker (conversion may have failed or not run)"
       exit 3
     fi
   fi
@@ -167,14 +167,14 @@ if [[ "$strict" -eq 1 ]]; then
   bad=0
   for f in "${CANDS[@]}"; do
     if [[ ! -f "$f" || ! -s "$f" ]]; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — AIFF missing or empty: $f"
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode - AIFF missing or empty: $f"
       bad=1
       break
     fi
     stem="${f%.aiff}"
     flac="${stem}.flac"
     if [[ -f "$flac" ]]; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — FLAC still present (expected removed): $flac"
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode - FLAC still present (expected removed): $flac"
       bad=1
       break
     fi
@@ -202,10 +202,10 @@ meta() {
   ffprobe -v error -show_entries "format_tags=${key}" -of default=noprint_wrappers=1:nokey=1 "$f" 2>/dev/null | head -1 | tr -d "\r" || true
 }
 
-# Compact track card for Telegram (tags + stream tech). Uses ffprobe only — already on PATH.
+# Compact track card for Telegram (tags + stream tech). Uses ffprobe only - already on PATH.
 format_meta_card() {
   local f="$1"
-  # Initialize every local — script runs under `set -u`.
+  # Initialize every local - script runs under `set -u`.
   local artist="" title="" album="" date="" genre="" trackno=""
   local codec="" rate="" bits="" chans="" dur_s="" br_bps=""
   local dur_fmt="" rate_fmt="" bits_fmt="" br_fmt="" line="" tech=""
@@ -510,7 +510,7 @@ payload = {
 }
 Path(os.environ["OFFER_PATH"] + ".tg.json").write_text(json.dumps(payload))
 PY
-  if curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+  if curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
       -H "Content-Type: application/json" \
       --data-binary "@${dir}/${token}.json.tg.json" >/dev/null; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: croc offer=$token count=$count size=$total file=$base zip=$temp_zip"
@@ -527,7 +527,7 @@ offer_resend() {
   size="$(stat -c%s "$file" 2>/dev/null || echo 0)"
   [[ "$size" -gt 0 ]] || return 4
   base="$(basename "$file")"
-  title="$(printf "%s" "${JOB_TITLE:-$base}" | sed 's/ — / - /g')"
+  title="$(printf "%s" "${JOB_TITLE:-$base}" | sed 's/ - / - /g')"
   dir="${ECHO_DUB_DELIVERY_DIR:-/root/bots/echodubbot/playlist_deliveries}"
   mkdir -p "$dir"
   chmod 700 "$dir" 2>/dev/null || true
@@ -569,7 +569,7 @@ payload = {
 (out / f"{token}.payload.json").chmod(0o600)
 PY
 
-  if curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+  if curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
       -H "Content-Type: application/json" \
       --data-binary "@${dir}/${token}.payload.json" >/dev/null; then
     rm -f "$dir/${token}.payload.json"

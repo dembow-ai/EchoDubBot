@@ -24,7 +24,7 @@ mkdir -p "$OUT_DIR" "$LOG_DIR" "$DELIVERY_DIR"
 chmod 700 "$DELIVERY_DIR" 2>/dev/null || true
 BOT_TOKEN=""
 if [[ -f /root/bots/echodubbot/.env ]]; then
-  BOT_TOKEN="$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' /root/bots/echodubbot/.env | head -1 | tr -d '\"')"
+  BOT_TOKEN="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN[[:space:]]*=[[:space:]]*//p' /root/bots/echodubbot/.env | head -1 | tr -d '\"\r' | tr -d "\047")"
 fi
 export BOT_TOKEN DELIVERY_DIR
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -153,7 +153,7 @@ print(len(files), total, token, payload)
 PY
 )
     if [[ "${DCOUNT:-0}" -gt 0 && -f "${DPAYLOAD:-}" ]]; then
-      if curl -sS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+      if curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
           -H "Content-Type: application/json" \
           --data-binary "@${DPAYLOAD}" >/dev/null; then
         DELIVERY_OK=1

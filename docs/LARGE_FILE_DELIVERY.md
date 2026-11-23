@@ -120,9 +120,17 @@ How do you want them delivered?
 - Delivery manifests live under `/root/bots/echodubbot/playlist_deliveries/` and expire after 48 hours.
 
 
-## Dedicated Boxd croc worker
+## Dedicated Boxd croc worker and self-hosted `croc-web`
 
 Croc uploads run on a separate Boxd machine named `echodub-croc`, not on the Telegram bot host. The bot posts the file to the worker's private HTTPS endpoint; the worker runs `croc store` and returns the link.
+
+The public getcroc.com store is **not** used for uploads: its stored-upload endpoint closes large uploads after about **5 minutes**, which breaks a 56 MB FLAC on a slow VM. The worker runs its own `croc-web` store with a 30-minute upload window and local loopback upload.
+
+Public store:
+
+```text
+https://croc-files.echodub-croc.nyc.boxd.sh
+```
 
 Bot settings:
 
@@ -133,10 +141,40 @@ ECHO_DUB_CROC_WORKER_TIMEOUT=1800
 ECHO_DUB_CROC_WORKER_FALLBACK=1
 ```
 
+Worker settings in `/etc/echodub-croc-worker.env`:
+
+```text
+ECHO_DUB_CROC_WORKER_SECRET=<64 hex chars>
+ECHO_DUB_CROC_STORE_URL=http://127.0.0.1:9014
+ECHO_DUB_CROC_STORE_PUBLIC_URL=https://croc-files.echodub-croc.nyc.boxd.sh
+```
+
+The worker uploads to `127.0.0.1:9014`, then rewrites the browser link and the `croc-store-v1` token origin to the public HTTPS host. This keeps the large upload local and avoids the proxy request timeout.
+
+`croc-web` service (worker):
+
+```bash
+sudo install -d -o boxd -g boxd -m 0700 /var/lib/croc-store
+/opt/croc-web/croc-web \
+  --bind 0.0.0.0:9014 \
+  --store-dir /var/lib/croc-store \
+  --store-max-transfer 1GiB \
+  --store-quota 5GiB \
+  --store-min-free 1GiB \
+  --store-downloads 3 \
+  --store-max-expiration 2w \
+  --store-create-rate 60 \
+  --store-active-uploads 4 \
+  --store-upload-timeout 30m \
+  croc-files.echodub-croc.nyc.boxd.sh
+```
+
 Worker files:
 
 - `scripts/vps-music/echodub-croc-worker.py`
 - `scripts/vps-music/echodub-croc-worker.service`
+- `scripts/vps-music/croc-web.service`
+- `croc-web.service` and `/opt/croc-web/croc-web`
 - `/etc/echodub-croc-worker.env` with `ECHO_DUB_CROC_WORKER_SECRET`
 
 The worker endpoint is `POST /store` with `X-Croc-Secret`, `X-Croc-Token`, and the raw file body. It rejects files over 1 GB and removes the temporary copy after a successful upload. If the worker is unavailable, the bot falls back to local `croc store` unless `ECHO_DUB_CROC_WORKER_FALLBACK=0`.

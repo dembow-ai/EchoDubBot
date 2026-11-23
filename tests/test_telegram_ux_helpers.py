@@ -445,11 +445,35 @@ class CrocOfferTests(unittest.TestCase):
         self.assertEqual(browser, "https://getcroc.com/s/AbCdEf123#v1.xyzTOKEN")
         self.assertTrue(token.startswith("croc-store-v1."))
 
+    def test_parses_self_hosted_browser_link(self):
+        bot = load_bot_module()
+        browser, token = bot._croc_store_links(
+            "Browser link: https://croc-files.example.boxd.sh/s/AbCd#v1.key\n"
+            "CLI recipient: croc-store-v1.abc.def\n"
+        )
+        self.assertEqual(browser, "https://croc-files.example.boxd.sh/s/AbCd#v1.key")
+        self.assertEqual(token, "croc-store-v1.abc.def")
+
     def test_oversize_offer_uses_send_and_dismiss_buttons(self):
         # The shell helper builds this callback shape; ensure the bot regex accepts it.
         bot = load_bot_module()
         self.assertIsNotNone(bot.CROC_CALLBACK_RE.match("croc:s:abcdef123456"))
         self.assertIsNotNone(bot.CROC_CALLBACK_RE.match("croc:n:abcdef123456"))
+
+
+class DeletePathTests(unittest.TestCase):
+    def test_rejects_root_and_traversal(self):
+        bot = load_bot_module()
+        self.assertEqual(bot.safe_music_delete_path("/srv/music"), "")
+        self.assertEqual(bot.safe_music_delete_path("/srv/music/../etc"), "")
+        self.assertEqual(bot.safe_music_delete_path("/srv/music/../../root"), "")
+
+    def test_accepts_child_path(self):
+        bot = load_bot_module()
+        self.assertEqual(
+            bot.safe_music_delete_path("/srv/music/orpheus/Track.flac"),
+            "/srv/music/orpheus/Track.flac",
+        )
 
 
 class PlaylistReviewTests(unittest.TestCase):

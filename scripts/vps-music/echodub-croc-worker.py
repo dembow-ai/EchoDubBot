@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Receive one file and store it with croc. Internal Boxd worker service."""
+import base64
+import hmac
 import json
 import os
 import re
@@ -11,15 +13,18 @@ from pathlib import Path
 
 SECRET = os.environ.get("ECHO_DUB_CROC_WORKER_SECRET", "").strip()
 CROC_BIN = os.environ.get("ECHO_DUB_CROC_BIN", "/usr/local/bin/croc").strip()
+CROC_STORE_URL = os.environ.get("ECHO_DUB_CROC_STORE_URL", "").strip()
+CROC_STORE_PUBLIC_URL = os.environ.get("ECHO_DUB_CROC_STORE_PUBLIC_URL", "").strip()
 WORK_DIR = Path(os.environ.get("ECHO_DUB_CROC_WORKER_DIR", "/tmp/echodub-croc"))
 MAX_BYTES = int(os.environ.get("ECHO_DUB_CROC_WORKER_MAX_BYTES", str(1024**3)))
 PORT = int(os.environ.get("ECHO_DUB_CROC_WORKER_PORT", "8099"))
-BROWSER_RE = re.compile(r"https://getcroc\.com/s/\S+")
+BROWSER_RE = re.compile(r"https?://[^\s/]+/s/\S+")
 CLI_RE = re.compile(r"croc-store-v1\.\S+")
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 1800
 
     def _json(self, code: int, payload: dict) -> None:
         body = json.dumps(payload).encode()
@@ -39,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/store":
             self._json(404, {"ok": False, "error": "not found"})
             return
-        if not SECRET or self.headers.get("X-Croc-Secret", "") != SECRET:
+        supplied = self.headers.get("X-Croc-Secret", "")
+        if not SECRET or not hmac.compare_digest(supplied, SECRET):
             self._json(403, {"ok": False, "error": "forbidden"})
             return
         try:
@@ -72,18 +78,20 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            proc = subprocess.run(
-                [
-                    CROC_BIN,
-                    "--yes",
-                    "--ignore-stdin",
-                    "store",
-                    "--downloads",
-                    "3",
-                    "--expiration",
-                    "1d",
-                    str(target),
-                ],
+            args = [
+                CROC_BIN,
+                "--yes",
+                "--ignore-stdin",
+                "store",
+                "--downloads",
+                "3",
+                "--expiration",
+                "1d",
+            ]
+            if CROC_STORE_URL:
+                args.extend(["--url", CROC_STORE_URL])
+            args.append(str(target))
+            proc = subprocess.run(args,
                 capture_output=True,
                 text=True,
                 timeout=1800,
@@ -108,12 +116,25 @@ class Handler(BaseHTTPRequestHandler):
             target.unlink()
         except OSError:
             pass
+        browser_url = browser.group(0)
+        cli_token = cli.group(0)
+        if CROC_STORE_PUBLIC_URL and CROC_STORE_URL:
+            browser_url = browser_url.replace(CROC_STORE_URL, CROC_STORE_PUBLIC_URL, 1)
+            origin = base64.urlsafe_b64encode(
+                CROC_STORE_PUBLIC_URL.encode()
+            ).decode().rstrip("=")
+            cli_token = re.sub(
+                r"^croc-store-v1\.[^.]+",
+                f"croc-store-v1.{origin}",
+                cli_token,
+                count=1,
+            )
         self._json(
             200,
             {
                 "ok": True,
-                "browser": browser.group(0),
-                "cli": cli.group(0),
+                "browser": browser_url,
+                "cli": cli_token,
                 "bytes": length,
                 "token": token,
             },
@@ -133,7 +154,11 @@ def main():
                 old.unlink()
         except OSError:
             pass
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    Server(("0.0.0.0", PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

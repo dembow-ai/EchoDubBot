@@ -100,6 +100,23 @@ class CandidateSelectionTests(unittest.TestCase):
         self.assertEqual(len(result["candidates"]), 4)
         self.assertTrue(all(item["title"].startswith("Song") for item in result["candidates"]))
 
+    def test_one_matcher_failure_does_not_abort_playlist(self):
+        playlist = pc.Playlist(source="spotify", kind="playlist", title="Mix", url="u")
+        good = track("Good", position=1)
+        bad = track("Bad", position=2)
+        playlist.tracks = [good, bad]
+
+        def pick(track_obj, hits, service):
+            if track_obj.title == "Bad":
+                raise RuntimeError("matcher blew up")
+            return {"status": "missing"}
+
+        with mock.patch.object(pc, "DEEZER_LOSSLESS_READY", False),              mock.patch.object(pc, "_cache_get", return_value=None),              mock.patch.object(pc, "_cache_put"),              mock.patch.object(pc, "_search_with_fallback", return_value=[]),              mock.patch.object(pc, "_tidal_search", return_value=[]),              mock.patch.object(pc, "_pick_service", side_effect=pick):
+            pc.match_tracks(playlist)
+        self.assertEqual(good.match_status, "missing")
+        self.assertEqual(bad.match_status, "missing")
+        self.assertEqual(bad.match_reason, "matcher error")
+
     def test_deezer_search_skipped_without_premium(self):
         playlist = pc.Playlist(source="spotify", kind="playlist", title="Mix", url="u")
         playlist.tracks = [track()]
@@ -107,6 +124,25 @@ class CandidateSelectionTests(unittest.TestCase):
             pc.match_tracks(playlist)
         deezer.assert_not_called()
         self.assertEqual(playlist.tracks[0].match_status, "missing")
+
+    def test_user_choice_promotes_tidal_candidate(self):
+        playlist = pc.Playlist(source="spotify", kind="playlist", title="Mix", url="u")
+        track_obj = track(position=3, match_status="uncertain")
+        track_obj.candidates = [
+            {
+                "service": "tidal",
+                "id": "431602376",
+                "url": "https://tidal.com/browse/track/431602376",
+                "score": 0.75,
+            }
+        ]
+        playlist.tracks = [track_obj]
+        chosen = pc.apply_choice(playlist, 3, 0)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.match_status, "matched")
+        self.assertEqual(chosen.target_service, "tidal")
+        self.assertEqual(chosen.qobuz_id, "")
+        self.assertIn(track_obj, pc.matched_tracks(playlist))
 
     def test_user_choice_promotes_uncertain_track(self):
         playlist = pc.Playlist(source="spotify", kind="playlist", title="Mix", url="u")
