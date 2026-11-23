@@ -432,5 +432,18 @@ class TelegramUxHelperTests(unittest.TestCase):
         self.assertIn("[orpheus]", text)
 
 
+class DeliveryOrderTests(unittest.TestCase):
+    def test_spek_image_is_sent_before_audio_document(self):
+        script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
+        send_fn = script.split("send_for_chat() {", 1)[1].split(
+            'IFS="," read -r -a id_arr', 1
+        )[0]
+        self.assertEqual(send_fn.count("local spek_caption"), 1)
+        self.assertLess(
+            send_fn.index('"photo=@${spek_png}"'),
+            send_fn.index('"document=@${file};filename=${base}"'),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

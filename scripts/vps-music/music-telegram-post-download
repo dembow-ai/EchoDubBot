@@ -359,22 +359,7 @@ send_for_chat() {
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendMessage failed chat=$id"
     fi
   fi
-  if [[ "$size" -le "$MAX_DOC" && "$size" -gt 0 ]]; then
-    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
-      -F "chat_id=${id}" \
-      -F "document=@${file};filename=${base}" \
-      --form-string "caption=${base}"; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendDocument failed chat=$id file=$base"
-    fi
-  else
-    local mb=$(( (size + 512*1024) / (1024*1024) ))
-    local msg="FLAC too large for Telegram bot upload (~${mb} MB; limit ~49 MB). Still on VPS:
-${file}"
-    tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-      -d "chat_id=${id}" \
-      --data-urlencode "text=${msg}" >/dev/null || true
-  fi
-  # Spek PNG after the audio document; failure is warn-only (never blocks audio).
+  # Spectrogram must arrive before the audio document.
   if [[ -n "$spek_png" && -f "$spek_png" && -s "$spek_png" ]]; then
     local spek_caption="spectrogram — ${base}"
     if [[ ${#spek_caption} -gt 1000 ]]; then
@@ -392,6 +377,21 @@ ${file}"
         echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek send failed chat=$id file=$base"
       fi
     fi
+  fi
+  if [[ "$size" -le "$MAX_DOC" && "$size" -gt 0 ]]; then
+    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
+      -F "chat_id=${id}" \
+      -F "document=@${file};filename=${base}" \
+      --form-string "caption=${base}"; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendDocument failed chat=$id file=$base"
+    fi
+  else
+    local mb=$(( (size + 512*1024) / (1024*1024) ))
+    local msg="FLAC too large for Telegram bot upload (~${mb} MB; limit ~49 MB). Still on VPS:
+${file}"
+    tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -d "chat_id=${id}" \
+      --data-urlencode "text=${msg}" >/dev/null || true
   fi
   # Tags + tech after spek (or after audio if spek skipped). ffprobe only; soft-fail.
   if [[ -n "$meta_text" ]]; then
