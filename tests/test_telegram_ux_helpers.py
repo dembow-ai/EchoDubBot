@@ -444,6 +444,10 @@ class DeliveryOrderTests(unittest.TestCase):
             send_fn.index('"document=@${file};filename=${base}"'),
         )
 
+    def test_streamrip_provider_uses_shared_audio_output(self):
+        script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
+        self.assertIn('streamrip) ROOT="$MUSIC_HOME/orpheus"', script)
+
 
 if __name__ == "__main__":
     unittest.main()
