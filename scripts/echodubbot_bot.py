@@ -9,6 +9,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta
 
 from telegram import (
@@ -37,6 +38,7 @@ from telegram.error import BadRequest
 
 import track_resolver
 import streamrip_manager
+import playlist_converter
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_IDS_RAW = os.getenv("ALLOWED_CHAT_IDS", "").strip()
@@ -92,6 +94,32 @@ DL_MEDIA_DIR = os.getenv(
     "ECHO_DUB_MEDIA_MANIFEST_DIR", "/root/bots/echodubbot/dl_media"
 ).strip()
 DL_MEDIA_CALLBACK_RE = re.compile(r"^dlm:([0-9a-f]{12}):([ms])$")
+PLAYLIST_STATE_DIR = os.getenv(
+    "ECHO_DUB_PLAYLIST_STATE_DIR", "/root/bots/echodubbot/playlist_sessions"
+).strip()
+PLAYLIST_CALLBACK_RE = re.compile(r"^pl:(dl|mk):([0-9a-f]{12})$")
+PLAYLIST_CHOICE_RE = re.compile(r"^plc:([0-9a-f]{12}):(\d+):(\d+)$")
+DEEZER_LOSSLESS_READY = os.getenv(
+    "ECHO_DUB_DEEZER_LOSSLESS", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
+DEEZER_URL_RE = re.compile(r"deezer\.com/(?:[a-z]{2}/)?track/\d+", re.I)
+CROC_OFFER_DIR = os.getenv(
+    "ECHO_DUB_CROC_OFFER_DIR", "/root/bots/echodubbot/croc_offers"
+).strip()
+CROC_CALLBACK_RE = re.compile(r"^croc:(s|n):([0-9a-f]{12})$")
+CROC_BIN = os.getenv("ECHO_DUB_CROC_BIN", "/usr/local/bin/croc").strip()
+CROC_LOG_DIR = os.getenv("ECHO_DUB_CROC_LOG_DIR", "/srv/music/logs").strip()
+CROC_TMP_DIR = os.getenv("ECHO_DUB_CROC_TMP_DIR", "/srv/music/croc_tmp").strip()
+CROC_UPLOAD_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_UPLOAD_TIMEOUT", "3600"))
+TELEGRAM_DELIVERY_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_TELEGRAM_DELIVERY_TIMEOUT", "7200"))
+CROC_WORKER_URL = os.getenv("ECHO_DUB_CROC_WORKER_URL", "").strip().rstrip("/")
+CROC_WORKER_SECRET = os.getenv("ECHO_DUB_CROC_WORKER_SECRET", "").strip()
+CROC_WORKER_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_WORKER_TIMEOUT", "1800"))
+CROC_WORKER_FALLBACK = os.getenv("ECHO_DUB_CROC_WORKER_FALLBACK", "1") == "1"
+PLAYLIST_DELIVERY_DIR = os.getenv(
+    "ECHO_DUB_PLAYLIST_DELIVERY_DIR", "/root/bots/echodubbot/playlist_deliveries"
+).strip()
+PLAYLIST_DELIVERY_RE = re.compile(r"^pld:(z|t):([0-9a-f]{12})$")
 MAX_CONCURRENT_DOWNLOADS_PER_USER = int(
     os.getenv("ECHO_DUB_MAX_CONCURRENT_PER_USER", "0") or "0"
 )
@@ -143,7 +171,7 @@ BOT_COMMANDS_MANAGER: list[tuple[str, str]] = [
     ("selftest", "Run health check"),
 ]
 
-# Rare operator tools — menu only when DevTools is ON in /settings.
+# Rare operator tools - menu only when DevTools is ON in /settings.
 BOT_COMMANDS_OPERATOR: list[tuple[str, str]] = [
     ("envdisapprove", "Remove .env allow-list id"),
     ("accesshelp", "Access model details"),
@@ -170,38 +198,38 @@ HELP_TEXT_VERBOSE = (
     "EchoDubBot ready. Primary path: /dl <url> or /dl \"Artist - Title\" for Orpheus FLAC "
     "(URL: Tidal/Deezer/Spotify/Qobuz; text: auto-queue on 100% match, else tap a candidate).\n\n"
     "Commands (also in the Telegram ⋮ menu when DevTools is ON):\n"
-    "/start — home\n"
-    "/dl — Orpheus FLAC download (URL or Artist - Title)\n"
-    "/status — your ids, access, and session\n"
-    "/settings — preview + DevTools; AIFF/delete-FLAC only when DevTools is ON "
+    "/start - home\n"
+    "/dl - Orpheus FLAC download (URL or Artist - Title)\n"
+    "/status - your ids, access, and session\n"
+    "/settings - preview + DevTools; AIFF/delete-FLAC only when DevTools is ON "
     "(legacy music-fetch; /dl Orpheus ignores them)\n"
-    "/convert — FLAC→AIFF on/off for legacy music-fetch (or /convert on | off)\n"
-    "/preview — Telegram preview on/off (or /preview on | off)\n"
-    "/deleteflac — delete FLAC after AIFF on/off for legacy music-fetch "
+    "/convert - FLAC→AIFF on/off for legacy music-fetch (or /convert on | off)\n"
+    "/preview - Telegram preview on/off (or /preview on | off)\n"
+    "/deleteflac - delete FLAC after AIFF on/off for legacy music-fetch "
     "(or /deleteflac on | off)\n"
-    "/search — legacy Qobuz search (DevTools; prefer /dl text search)\n"
-    "/queue — show active/recent jobs\n"
-    "/clearqueue — stop workers and clear active queue entries (managers)\n"
-    "/cleanup — cleanup old logs/temp markers (managers)\n"
-    "/purge — purge queue event history (managers)\n"
-    "/delete — delete a path under /srv/music (managers)\n"
-    "/selftest — run bot health checks (managers)\n"
-    "/restart — restart the bot (managers)\n"
-    "/stop — stop workers and restart bot (managers)\n"
-    "/id — your chat/user id\n"
-    "/admin — invite & access control panel (managers)\n"
-    "/invite — create a deep link; anyone who opens t.me/…?start=… in private chat is "
+    "/search - legacy Qobuz search (DevTools; prefer /dl text search)\n"
+    "/queue - show active/recent jobs\n"
+    "/clearqueue - stop workers and clear active queue entries (managers)\n"
+    "/cleanup - cleanup old logs/temp markers (managers)\n"
+    "/purge - purge queue event history (managers)\n"
+    "/delete - delete a path under /srv/music (managers)\n"
+    "/selftest - run bot health checks (managers)\n"
+    "/restart - restart the bot (managers)\n"
+    "/stop - stop workers and restart bot (managers)\n"
+    "/id - your chat/user id\n"
+    "/admin - invite & access control panel (managers)\n"
+    "/invite - create a deep link; anyone who opens t.me/…?start=… in private chat is "
     "added to the bot-managed allow-list (optional: max uses, expiry like 7d or 48h; "
     "optional trailing `for <user_id>` limits the link to that account and clears their "
     "post-/revoke invite block)\n"
-    "/inviteallow — clear post-/revoke block so someone can use shared /invite links again\n"
-    "/invites — list active invites\n"
-    "/inviterevoke — revoke one unused invite by token prefix (>= 8 hex chars from the URL)\n"
-    "/disapprove — remove a user/chat id from the bot-managed list (inline confirm; same as /revoke, /deauthorize)\n"
-    "/envdisapprove — remove an id from ALLOWED_CHAT_IDS in the bot .env (inline confirm; restarts bot)\n"
-    "/accesshelp — access model, invites, USER_MANAGER_TELEGRAM_IDS, .env-only ids\n"
-    "/accessdoc — send ACCESS_AND_INVITES.txt as a file (operators only)\n"
-    "/help — this message\n\n"
+    "/inviteallow - clear post-/revoke block so someone can use shared /invite links again\n"
+    "/invites - list active invites\n"
+    "/inviterevoke - revoke one unused invite by token prefix (>= 8 hex chars from the URL)\n"
+    "/disapprove - remove a user/chat id from the bot-managed list (inline confirm; same as /revoke, /deauthorize)\n"
+    "/envdisapprove - remove an id from ALLOWED_CHAT_IDS in the bot .env (inline confirm; restarts bot)\n"
+    "/accesshelp - access model, invites, USER_MANAGER_TELEGRAM_IDS, .env-only ids\n"
+    "/accessdoc - send ACCESS_AND_INVITES.txt as a file (operators only)\n"
+    "/help - this message\n\n"
     "If the / command list is empty or stale: send /refreshui, or fully quit and reopen "
     "Telegram (the app caches bot menus for a few minutes). In groups, use "
     "/command@YourBotName if the bot does not see plain /commands.\n\n"
@@ -224,11 +252,11 @@ def build_dl_howto_text() -> str:
 def build_compact_help_text(*, can_manage: bool = False) -> str:
     """Short overview when DevTools is OFF (see /settings)."""
     lines = [
-        "/dl — download FLAC (URL or \"Artist - Title\")",
+        "/dl - download FLAC (URL or \"Artist - Title\")",
         "/queue · /settings · /start",
     ]
     if can_manage:
-        lines.append("/admin · /invite — manage access")
+        lines.append("/admin · /invite - manage access")
     else:
         lines.append("Need access? Ask a manager for an invite.")
     lines.append("Stale menu? /refreshui")
@@ -247,7 +275,7 @@ def build_help_reply_text(*, can_manage: bool = False) -> str:
 
 def build_public_start_text() -> str:
     return (
-        "EchoDubBot — invite only.\n"
+        "EchoDubBot - invite only.\n"
         "Have a link? Open it and tap Start.\n"
         "Need access? Request access below."
     )
@@ -325,7 +353,7 @@ def build_after_queue_keyboard() -> InlineKeyboardMarkup:
 
 
 def build_admin_panel_text() -> str:
-    return "🛠 Admin — invites & access (Telegram users, not streaming logins)"
+    return "🛠 Admin - invites & access (Telegram users, not streaming logins)"
 
 
 def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
@@ -368,7 +396,7 @@ ACCESS_HELP_TEXT = (
     "• Everyone else is added automatically when they open an **`/invite`** deep link in a "
     "**private** chat with the bot (`t.me/YourBot?start=…`). Their **user id** is appended to "
     f"`{os.path.basename(DYNAMIC_ALLOWED_IDS_FILE)}` (merged with `.env`).\n"
-    "• If `ALLOWED_CHAT_IDS` is **empty**, anyone can use the bot — not recommended on a public bot.\n\n"
+    "• If `ALLOWED_CHAT_IDS` is **empty**, anyone can use the bot - not recommended on a public bot.\n\n"
     "**Invite management**\n"
     "• `/invite` creates a link; optional **`for <telegram_user_id>`** at the end makes a "
     "personal link (only that account can redeem; also clears their invite block if any). "
@@ -389,9 +417,9 @@ ACCESS_HELP_TEXT = (
     "• If `USER_MANAGER_TELEGRAM_IDS` is set (comma-separated **user** ids), only those users.\n"
     "• If unset and `ALLOWED_CHAT_IDS` is non-empty, any currently allowed user may do it.\n\n"
     "**Download quotas (optional)**\n"
-    "• `ECHO_DUB_MAX_CONCURRENT_PER_USER` — max active jobs attributed to your Telegram "
+    "• `ECHO_DUB_MAX_CONCURRENT_PER_USER` - max active jobs attributed to your Telegram "
     "user id (0 = off). Needs queue events with `telegram_user_id` / `telegram_chat_id` etc.\n"
-    "• `ECHO_DUB_MAX_STARTS_PER_USER_PER_DAY` — max successful queue starts per UTC day (0 = off).\n\n"
+    "• `ECHO_DUB_MAX_STARTS_PER_USER_PER_DAY` - max successful queue starts per UTC day (0 = off).\n\n"
     "**Operator reference file**\n"
     "• `/accessdoc` sends `ACCESS_AND_INVITES.txt` from the server as a Telegram document "
     "(same gate as `/invite`: managers only). Path: `ECHO_DUB_ACCESS_DOC_PATH` or default "
@@ -577,7 +605,9 @@ def pick_orpheus_dl_match(
     """
     services = payload.get("services") or {}
     tidal_rows = list(services.get("tidal") or [])
-    deezer_rows = list(services.get("deezer") or [])
+    deezer_rows = (
+        list(services.get("deezer") or []) if deezer_lossless_ready() else []
+    )
     tidal_hits = [
         row
         for row in tidal_rows
@@ -637,6 +667,8 @@ def flatten_orpheus_candidates(
     max_per_service: int = ORPHEUS_CANDIDATE_PER_SERVICE,
 ) -> list[dict]:
     """Build a flat candidate list for buttons (Tidal then Deezer), URLs required."""
+    if not deezer_lossless_ready():
+        deezer_rows = []
     out: list[dict] = []
     for service, rows in (("tidal", tidal_rows), ("deezer", deezer_rows)):
         taken = 0
@@ -683,7 +715,7 @@ def register_orpheus_candidate_picks(
         if not url:
             continue
         arts, title = candidate_artist_title(row)
-        display = f"{arts} — {title}".strip(" —")
+        display = f"{arts} - {title}".strip(" -")
         token = secrets.token_urlsafe(8)
         _ORPHEUS_PICK_BY_TOKEN[token] = {
             "url": url,
@@ -746,7 +778,7 @@ def format_orpheus_candidates_reply(
     label = f"{artist} - {title}" if artist else title
     if with_buttons:
         return (
-            f"No exact match for “{label}” — tap a result:"
+            f"No exact match for “{label}” - tap a result:"
         )
     lines = [
         f"No exact {kind} match for “{label}”",
@@ -764,7 +796,7 @@ def format_orpheus_candidates_reply(
                 arts, track = candidate_artist_title(row)
                 year = row.get("year") or ""
                 year_bit = f" ({year})" if year else ""
-                lines.append(f"  {i}. {arts} — {track}{year_bit}")
+                lines.append(f"  {i}. {arts} - {track}{year_bit}")
                 url = row.get("url") or ""
                 if url:
                     lines.append(f"     {url}")
@@ -1149,7 +1181,7 @@ def format_status_card(update: Update) -> str:
         detail = " · ".join(parts) if parts else "matched allow-list"
     else:
         access_state = "denied"
-        detail = "not on allow-list — use an /invite link or contact an operator"
+        detail = "not on allow-list - use an /invite link or contact an operator"
 
     mgr = "yes" if can_manage_allowed_users(update) else "no"
     dev = "on" if read_devtools_pref() else "off"
@@ -1542,6 +1574,15 @@ def is_spotify_url(url: str) -> bool:
     return bool(url and SPOTIFY_URL_RE.search(url))
 
 
+def is_deezer_url(url: str) -> bool:
+    return bool(url and DEEZER_URL_RE.search(url))
+
+
+def deezer_lossless_ready() -> bool:
+    """Deezer is only a download target with a Premium/HiFi session."""
+    return DEEZER_LOSSLESS_READY
+
+
 async def _queue_download_job(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1585,13 +1626,26 @@ async def _queue_download_job(
     if update.effective_user:
         job_env["ECHO_DUB_REQUESTER_USER_ID"] = str(update.effective_user.id)
 
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=job_env,
-    )
-    stdout, stderr = await proc.communicate()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=job_env,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        if status is not None:
+            await safe_edit(status, "❌ Queue helper timed out.")
+        return 1
+    except OSError as exc:
+        if status is not None:
+            await safe_edit(status, f"❌ Could not start queue helper.\n{type(exc).__name__}")
+        return 1
     out = (
         stdout.decode("utf-8", errors="replace")
         + stderr.decode("utf-8", errors="replace")
@@ -1629,6 +1683,22 @@ async def queue_orpheus_dl(
     *,
     status_message=None,
 ) -> int:
+    if is_deezer_url(url) and not deezer_lossless_ready():
+        message = "🔒 Deezer lossless is not configured. Use Qobuz or Tidal."
+        if status_message is not None:
+            try:
+                await status_message.edit_text(message)
+                return 1
+            except Exception:
+                pass
+        target = (
+            update.callback_query.message
+            if update and update.callback_query
+            else (update.message if update else None)
+        )
+        if target:
+            await target.reply_text(message)
+        return 1
     return await _queue_download_job(
         update,
         context,
@@ -1647,6 +1717,25 @@ async def queue_lossless_dl(
     *,
     status_message=None,
 ) -> int:
+    if is_deezer_url(url) and not deezer_lossless_ready():
+        message = (
+            "🔒 Deezer lossless is not configured.\n"
+            "Use Qobuz or Tidal, or add a Deezer Premium/HiFi session first."
+        )
+        if status_message is not None:
+            try:
+                await status_message.edit_text(message)
+                return 1
+            except Exception:
+                pass
+        target = (
+            update.callback_query.message
+            if update and update.callback_query
+            else (update.message if update else None)
+        )
+        if target:
+            await target.reply_text(message)
+        return 1
     command = (
         "music-streamrip-dl"
         if streamrip_manager.ready_for_url(url)
@@ -1665,7 +1754,7 @@ async def queue_lossless_dl(
 def build_unavailable_reply(known: str, links: list[dict], detail: str = "") -> str:
     if links:
         lines = [known, "Not available on Qobuz. Purchase:"]
-        lines.extend(f"• {item['provider']} — {item['url']}" for item in links)
+        lines.extend(f"• {item['provider']} - {item['url']}" for item in links)
         return "\n".join(lines)
     reason = detail.strip() or "No Qobuz release or purchase link was found."
     return f"{known}\nNot available on Qobuz.\n{reason}"
@@ -1681,7 +1770,7 @@ async def queue_spotify_dl(
     result = await asyncio.to_thread(track_resolver.resolve, url)
     source, download_url = streamrip_manager.download_url_for_result(result)
     spotify = result.get("spotify") or {}
-    label = " — ".join(
+    label = " - ".join(
         part
         for part in (
             str(result.get("artist") or spotify.get("artist") or "").strip(),
@@ -1707,7 +1796,7 @@ async def queue_spotify_dl(
                 winner = None
             if winner and winner.get("url"):
                 service = (winner.get("service") or "Tidal").capitalize()
-                await note.edit_text(f"Spotify → {service} · {known}")
+                await safe_edit(note, f"Spotify → {service} · {known}")
                 return await queue_lossless_dl(
                     update,
                     context,
@@ -1715,14 +1804,20 @@ async def queue_spotify_dl(
                     url=str(winner["url"]),
                     status_message=note,
                 )
-        links = await asyncio.to_thread(
-            track_resolver.purchase_links, measure_artist, measure_title
-        )
+        try:
+            links = await asyncio.to_thread(
+                track_resolver.purchase_links, measure_artist, measure_title
+            )
+        except Exception:
+            links = []
         detail = str(result.get("detail") or "").strip()
-        await note.edit_text(build_unavailable_reply(known, links, detail))
+        reply = build_unavailable_reply(known, links, detail)
+        if len(reply) > 4000:
+            reply = reply[:3997] + "..."
+        await edit_or_send(note, reply)
         return 1
 
-    await note.edit_text(f"Spotify → {source.capitalize()} · {label}")
+    await safe_edit(note, f"Spotify → {source.capitalize()} · {label}")
     return await queue_lossless_dl(
         update,
         context,
@@ -2354,7 +2449,7 @@ async def send_queue_view(
         try:
             await update.callback_query.edit_message_text(text=text, reply_markup=kb)
         except BadRequest as exc:
-            # Refresh / filter tap with unchanged content — ignore Telegram no-op.
+            # Refresh / filter tap with unchanged content - ignore Telegram no-op.
             if "message is not modified" not in str(exc).lower():
                 raise
     elif update.message:
@@ -2517,7 +2612,7 @@ async def queue_music_fetch(
         else ""
     )
     preview_line = (
-        "Job started — you'll get previews here only.\n"
+        "Job started - you'll get previews here only.\n"
         if proc.returncode == 0 and read_preview_pref()
         else ""
     )
@@ -2847,7 +2942,8 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await send_search_results(update, context, query, offset=0, kind="all")
     except Exception as exc:  # noqa: BLE001
-        await update.message.reply_text(f"Search failed: {exc}")
+        print(f"search failed: {type(exc).__name__}", flush=True)
+        await update.message.reply_text("Search failed. Try again in a moment.")
 
 
 async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2881,6 +2977,9 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     url, title = extract_url_and_title(raw)
     if url:
+        if playlist_converter.detect(url):
+            await queue_playlist_link(update, context, url, title=title)
+            return
         if is_spotify_url(url):
             await queue_spotify_dl(update, context, title=title, url=url)
             return
@@ -2905,13 +3004,14 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         resolver_task = asyncio.create_task(
             asyncio.to_thread(track_resolver.resolve, f"{artist} - {track_or_album}")
         )
-    # No “Searching…” chatter — go straight to match, buttons, or error.
+    # No “Searching…” chatter - go straight to match, buttons, or error.
     try:
         payload = await run_orpheus_catalog_search(search_q, kind=kind, limit=8)
     except Exception as exc:  # noqa: BLE001
         if resolver_task:
             resolver_task.cancel()
-        await update.message.reply_text(f"Search failed: {exc}")
+        print(f"dl search failed: {type(exc).__name__}", flush=True)
+        await update.message.reply_text("Search failed. Try again in a moment.")
         return
 
     resolution = None
@@ -2954,9 +3054,9 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     service = (winner.get("service") or "orpheus").strip().capitalize()
     display = (
-        f"{', '.join(winner.get('artists') or [winner.get('artist') or ''])} — "
+        f"{', '.join(winner.get('artists') or [winner.get('artist') or ''])} - "
         f"{winner.get('title') or track_or_album}"
-    ).strip(" —")
+    ).strip(" -")
     job_title = display or (f"{artist} - {track_or_album}" if artist else track_or_album)
     if service:
         job_title = f"{service}: {job_title}"
@@ -3015,6 +3115,26 @@ async def purge_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def safe_music_delete_path(raw_path: str) -> str:
+    """Return a real path strictly inside /srv/music, or empty string."""
+    raw = (raw_path or "").strip()
+    if not raw:
+        return ""
+    try:
+        real = os.path.realpath(raw)
+        root = os.path.realpath("/srv/music")
+    except OSError:
+        return ""
+    if real == root:
+        return ""
+    try:
+        if os.path.commonpath([root, real]) != root:
+            return ""
+    except ValueError:
+        return ""
+    return real
+
+
 async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
@@ -3026,10 +3146,11 @@ async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not path:
         await update.message.reply_text("Usage: /delete <absolute path under /srv/music>")
         return
-    if not path.startswith("/srv/music/"):
+    safe_path = safe_music_delete_path(path)
+    if not safe_path:
         await update.message.reply_text("Delete allowed only under /srv/music/")
         return
-    token = register_pending_admin_action(context, "delete", {"path": path})
+    token = register_pending_admin_action(context, "delete", {"path": safe_path})
     await update.message.reply_text(
         f"Delete this path?\n`{path}`",
         reply_markup=build_admin_confirm_keyboard(token, "Delete"),
@@ -3040,7 +3161,7 @@ async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def remove_id_from_dotenv_allowed_chat_ids(env_path: str, tid: str) -> tuple[bool, str]:
     """
     Remove tid from ALLOWED_CHAT_IDS= in env_path (single line, atomic replace).
-    Does not restart the service — caller should restart so ALLOWED_IDS reloads.
+    Does not restart the service - caller should restart so ALLOWED_IDS reloads.
     """
     tid_n = normalize_tgid(tid)
     if not tid_n:
@@ -3096,7 +3217,7 @@ def remove_id_from_dotenv_allowed_chat_ids(env_path: str, tid: str) -> tuple[boo
         return False, f"Cannot write env file: {exc}"
     extra = ""
     if tid_n in read_dynamic_allowed_ids():
-        extra = " Note: this id is still in the bot-managed invite file — use /disapprove to drop it there too."
+        extra = " Note: this id is still in the bot-managed invite file - use /disapprove to drop it there too."
     return True, f"Removed {tid_n} from ALLOWED_CHAT_IDS in .env.{extra}"
 
 
@@ -3111,7 +3232,7 @@ async def envdisapprove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await maybe_send_id_once(update)
     if not ALLOWED_IDS:
         await update.message.reply_text(
-            "ALLOWED_CHAT_IDS is empty — the bot is in open mode; nothing to remove from .env."
+            "ALLOWED_CHAT_IDS is empty - the bot is in open mode; nothing to remove from .env."
         )
         return
     if len(context.args or []) != 1:
@@ -3135,7 +3256,7 @@ async def envdisapprove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = str(update.effective_user.id) if update.effective_user else ""
     warn = ""
     if uid and tid == uid:
-        warn = "\n\n⚠️ You are removing your own id from .env — after restart you may lose access unless you stay in the invite file or you re-add yourself."
+        warn = "\n\n⚠️ You are removing your own id from .env - after restart you may lose access unless you stay in the invite file or you re-add yourself."
     token = register_pending_admin_action(context, "envdisapprove", {"tid": tid})
     await update.message.reply_text(
         f"Remove `{tid}` from **ALLOWED_CHAT_IDS** in `.env` on this server and restart the bot?\n"
@@ -3157,7 +3278,7 @@ async def disapprove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await maybe_send_id_once(update)
     if not ALLOWED_IDS:
         await update.message.reply_text(
-            "ALLOWED_CHAT_IDS is empty — the bot is in open mode; there is no allow-list to edit in-bot."
+            "ALLOWED_CHAT_IDS is empty - the bot is in open mode; there is no allow-list to edit in-bot."
         )
         return
     if len(context.args or []) != 1:
@@ -3274,7 +3395,7 @@ async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Invite link created\n\n"
         f"{link}\n\n"
-        "Share it with the person. They open it and tap Start — they're added.\n"
+        "Share it with the person. They open it and tap Start - they're added.\n"
         f"Max joins: {max_uses}.{exp_note}{only_note}\n"
         f"Revoke early: /inviterevoke {tok[:12]}…"
     )
@@ -3318,7 +3439,7 @@ def format_invites_text() -> str:
             else None
         )
         ro_s = f" · personal→{ro_n}" if ro_n else ""
-        lines.append(f"• {short} — used {us}/{mu}{exs}{ro_s}")
+        lines.append(f"• {short} - used {us}/{mu}{exs}{ro_s}")
     body = "\n".join(lines)
     if len(body) > 4000:
         body = body[:3990] + "\n…(truncated)"
@@ -3355,7 +3476,7 @@ async def create_default_invite_link(update: Update, context: ContextTypes.DEFAU
     return (
         "Invite link created\n\n"
         f"{link}\n\n"
-        "Share it with the person. They open it and tap Start — they're added.\n"
+        "Share it with the person. They open it and tap Start - they're added.\n"
         f"Max joins: {INVITE_DEFAULT_MAX_USES}.{exp_note}\n"
         f"Revoke early: /inviterevoke {tok[:12]}…"
     )
@@ -3415,7 +3536,7 @@ async def inviterevoke_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code, detail = revoke_invite_by_prefix(arg[0])
     if code == 1:
         log_admin_action(update, "invite_revoke", "success", detail)
-        await update.message.reply_text("OK — " + detail)
+        await update.message.reply_text("OK - " + detail)
     elif code == -1:
         await update.message.reply_text(detail)
     elif code == -2:
@@ -3657,12 +3778,866 @@ def load_download_media_manifest(token: str) -> dict | None:
     return data
 
 
+async def safe_edit(message, text: str, **kwargs) -> bool:
+    """Edit a Telegram message without crashing on an expired/deleted target."""
+    try:
+        await message.edit_text(text, **kwargs)
+        return True
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return True
+        return False
+    except Exception:
+        return False
+
+
+async def edit_or_send(message, text: str, **kwargs) -> bool:
+    """Edit in place; if that is impossible, send a fresh message."""
+    if await safe_edit(message, text, **kwargs):
+        return True
+    try:
+        await message.reply_text(text, **kwargs)
+        return True
+    except Exception:
+        return False
+
+
 async def _delete_message_later(message, seconds: int = 60) -> None:
     await asyncio.sleep(seconds)
     try:
         await message.delete()
     except Exception:
         pass
+
+
+def _playlist_sessions_dir() -> str:
+    os.makedirs(PLAYLIST_STATE_DIR, mode=0o700, exist_ok=True)
+    return PLAYLIST_STATE_DIR
+
+
+def save_playlist_session(
+    playlist: playlist_converter.Playlist,
+    chat_id: int | str,
+    requester_id: int | str,
+) -> str:
+    directory = _playlist_sessions_dir()
+    now = int(time.time())
+    for name in os.listdir(directory):
+        path = os.path.join(directory, name)
+        try:
+            if now - os.path.getmtime(path) > 7 * 24 * 3600:
+                os.remove(path)
+        except OSError:
+            pass
+    token = secrets.token_hex(6)
+    payload = {
+        "token": token,
+        "created_at": now,
+        "chat_id": str(chat_id),
+        "requester_id": str(requester_id),
+        "playlist": playlist.as_dict(),
+        "qobuz": None,
+    }
+    path = os.path.join(directory, f"{token}.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.chmod(path, 0o600)
+    return token
+
+
+def load_playlist_session(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(PLAYLIST_STATE_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def save_playlist_payload(payload: dict) -> None:
+    token = str(payload.get("token") or "")
+    if not re.fullmatch(r"[0-9a-f]{12}", token):
+        return
+    os.makedirs(PLAYLIST_STATE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(PLAYLIST_STATE_DIR, f"{token}.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.chmod(path, 0o600)
+
+
+def save_playlist_qobuz(token: str, result: dict) -> None:
+    payload = load_playlist_session(token)
+    if not payload:
+        return
+    payload["qobuz"] = result
+    save_playlist_payload(payload)
+
+
+def _candidate_labels(track: playlist_converter.Track) -> list[str]:
+    titles = [str(item.get("title") or "Unknown") for item in track.candidates[:4]]
+    pending = []
+    for candidate in track.candidates[:4]:
+        title = str(candidate.get("title") or "Unknown")
+        artist = str(candidate.get("artist") or "")
+        label = f"{title} - {artist}" if titles.count(title) > 1 and artist else title
+        pending.append((label, str(candidate.get("service") or "")))
+    labels = []
+    for label, service in pending:
+        if labels.count(label) or sum(1 for other, _ in pending if other == label) > 1:
+            label = f"{label} [{service.capitalize()}]"
+        labels.append(label[:60])
+    return labels
+
+
+def build_playlist_review(
+    token: str, playlist: playlist_converter.Playlist
+) -> tuple[str, InlineKeyboardMarkup | None, playlist_converter.Track | None]:
+    pending = playlist_converter.uncertain_tracks(playlist)
+    if not pending:
+        return ("", None, None)
+    track = pending[0]
+    total = len(pending)
+    text = (
+        f"🔎 Review {total} uncertain track{'s' if total != 1 else ''}\n"
+        f"Source: {track.artist} - {track.title}\n"
+        "Pick the closest lossless match:"
+    )
+    labels = _candidate_labels(track)
+    buttons = [
+        InlineKeyboardButton(
+            label or f"Candidate {index + 1}",
+            callback_data=f"plc:{token}:{track.position}:{index}",
+        )
+        for index, label in enumerate(labels)
+    ]
+    rows = [[button] for button in buttons]
+    return text, InlineKeyboardMarkup(rows), track
+
+
+def playlist_from_session(payload: dict) -> playlist_converter.Playlist:
+    data = payload.get("playlist") or {}
+    tracks = [
+        playlist_converter.Track(**track)
+        for track in data.get("tracks", [])
+        if isinstance(track, dict)
+    ]
+    return playlist_converter.Playlist(
+        source=str(data.get("source") or ""),
+        kind=str(data.get("kind") or ""),
+        title=str(data.get("title") or "Playlist"),
+        url=str(data.get("url") or ""),
+        cover=str(data.get("cover") or ""),
+        truncated=bool(data.get("truncated")),
+        tracks=tracks,
+    )
+
+
+def build_playlist_keyboard(
+    token: str, playlist: playlist_converter.Playlist | None = None
+) -> InlineKeyboardMarkup:
+    row = [
+        InlineKeyboardButton("⬇️ Download all", callback_data=f"pl:dl:{token}")
+    ]
+    if playlist is None or playlist_converter.qobuz_tracks(playlist):
+        row.append(
+            InlineKeyboardButton(
+                "🎧 Create Qobuz playlist", callback_data=f"pl:mk:{token}"
+            )
+        )
+    return InlineKeyboardMarkup([row])
+
+
+def build_playlist_summary(playlist: playlist_converter.Playlist) -> str:
+    matched = sum(1 for track in playlist.tracks if track.match_status == "matched")
+    uncertain = sum(1 for track in playlist.tracks if track.match_status == "uncertain")
+    missing = len(playlist.tracks) - matched - uncertain
+    counts = {
+        service: sum(
+            1
+            for track in playlist.tracks
+            if track.match_status == "matched" and track.target_service == service
+        )
+        for service in ("qobuz", "tidal", "deezer")
+    }
+    lines = [
+        f"🎧 {playlist.title}",
+        f"{playlist.source.capitalize()} · {len(playlist.tracks)} tracks",
+        f"Matched {matched} · Qobuz {counts['qobuz']} · Tidal {counts['tidal']} · Deezer {counts['deezer']}",
+        f"Uncertain {uncertain} · Missing {missing}",
+    ]
+    if playlist.truncated:
+        lines.append("Source list was truncated; showing the first portion.")
+    if not matched:
+        lines.append("No confident Qobuz/Tidal/Deezer matches. Nothing will be added.")
+    else:
+        lines.append("Choose an action below. Uncertain tracks are excluded.")
+    return "\n".join(lines)
+
+
+async def queue_playlist_link(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    url: str,
+    title: str = "",
+) -> int:
+    target = update.callback_query.message if update.callback_query else update.message
+    if not target:
+        return 1
+    detected = playlist_converter.detect(url)
+    if not detected:
+        return 1
+    status = await target.reply_text(
+        f"🎧 {detected['source'].capitalize()} playlist · reading track list…"
+    )
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        last_percent = {"value": -1}
+
+        def progress(done: int, total: int) -> None:
+            if not total:
+                return
+            percent = int(done * 100 / total)
+            if done < total and percent < last_percent["value"] + 10:
+                return
+            last_percent["value"] = percent
+            text = f"🎧 Matching tracks · {done}/{total}"
+            async def _progress_edit():
+                await safe_edit(status, text)
+            try:
+                asyncio.run_coroutine_threadsafe(_progress_edit(), loop)
+            except RuntimeError:
+                pass
+
+        try:
+            playlist = await asyncio.to_thread(
+                playlist_converter.analyze, url, progress
+            )
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            await safe_edit(status, f"❌ Playlist read failed.\n{detail[:300]}")
+            return
+        chat_id = update.effective_chat.id if update.effective_chat else ""
+        requester = update.effective_user.id if update.effective_user else ""
+        token = await asyncio.to_thread(
+            save_playlist_session, playlist, chat_id, requester
+        )
+        payload = await asyncio.to_thread(load_playlist_session, token) or {}
+        payload["summary_message_id"] = status.message_id
+        await asyncio.to_thread(save_playlist_payload, payload)
+        matched = sum(
+            1 for track in playlist.tracks if track.match_status == "matched"
+        )
+        keyboard = build_playlist_keyboard(token, playlist) if matched else None
+        if not await safe_edit(
+            status, build_playlist_summary(playlist), reply_markup=keyboard
+        ):
+            return
+        review_text, review_keyboard, _track = build_playlist_review(token, playlist)
+        if review_text and review_keyboard is not None:
+            review = await target.reply_text(
+                review_text, reply_markup=review_keyboard
+            )
+            payload["review_message_id"] = review.message_id
+            await asyncio.to_thread(save_playlist_payload, payload)
+
+    async def guarded() -> None:
+        try:
+            await run()
+        except Exception as exc:
+            await safe_edit(status, f"❌ Playlist failed.\n{type(exc).__name__}")
+
+    asyncio.create_task(guarded())
+    return 0
+
+
+async def on_playlist_choice_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    q = update.callback_query
+    if not q:
+        return
+    match = PLAYLIST_CHOICE_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    token, position_raw, candidate_raw = match.groups()
+    payload = load_playlist_session(token)
+    if not payload:
+        await q.answer("This playlist session has expired.", show_alert=True)
+        return
+    requester = str(payload.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This playlist belongs to someone else.", show_alert=True)
+        return
+    playlist = playlist_from_session(payload)
+    track = playlist_converter.apply_choice(
+        playlist, int(position_raw), int(candidate_raw)
+    )
+    if not track:
+        await q.answer("That choice is no longer available.", show_alert=True)
+        return
+    payload["playlist"] = playlist.as_dict()
+    try:
+        save_playlist_payload(payload)
+    except OSError:
+        await q.answer("Could not save that match. Try again.", show_alert=True)
+        return
+    await q.answer("Match saved.")
+
+    review_text, review_keyboard, _next_track = build_playlist_review(token, playlist)
+    if review_text and review_keyboard is not None:
+        try:
+            await q.edit_message_text(review_text, reply_markup=review_keyboard)
+        except Exception:
+            pass
+        return
+
+    try:
+        await q.edit_message_text("✅ Review complete. All uncertain tracks are resolved.")
+    except Exception:
+        pass
+    summary_id = payload.get("summary_message_id")
+    chat_id = payload.get("chat_id")
+    if summary_id and chat_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=int(chat_id),
+                message_id=int(summary_id),
+                text=build_playlist_summary(playlist),
+                reply_markup=build_playlist_keyboard(token, playlist),
+            )
+        except Exception:
+            pass
+
+
+async def queue_playlist_download(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    playlist: playlist_converter.Playlist,
+    token: str,
+    status,
+) -> int:
+    matched = playlist_converter.matched_tracks(playlist)
+    if not matched:
+        await status.edit_text("❌ No Qobuz, Tidal, or Deezer matches to download.")
+        return 1
+    tracks = [
+        {
+            "service": track.target_service,
+            "url": track.target_url,
+            "title": f"{track.artist} - {track.title}",
+            "position": track.position,
+        }
+        for track in sorted(matched, key=lambda item: item.position)
+        if track.target_url
+    ]
+    manifest_path = os.path.join(PLAYLIST_STATE_DIR, f"{token}.download.json")
+    try:
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            json.dump({"tracks": tracks}, handle)
+        os.chmod(manifest_path, 0o600)
+    except OSError:
+        await safe_edit(status, "❌ Could not save the playlist download manifest.")
+        return 1
+
+    env = subprocess_env_for_orpheus_dl(
+        requester_chat_id=requester_chat_id_for_env(update)
+    )
+    env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+    env["ECHO_DUB_DELIVERY_ASK"] = "1"
+    env["ECHO_DUB_DELIVERY_TOKEN"] = token
+    env["ECHO_DUB_DELIVERY_DIR"] = PLAYLIST_DELIVERY_DIR
+    if update.effective_user:
+        env["ECHO_DUB_REQUESTER_USER_ID"] = str(update.effective_user.id)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/usr/local/bin/music-playlist-dl",
+            manifest_path,
+            playlist.title,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=3600)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await safe_edit(status, "❌ Playlist download queue timed out.")
+        return 1
+    except OSError as exc:
+        await safe_edit(status, f"❌ Could not start playlist download.\n{type(exc).__name__}")
+        return 1
+    if proc.returncode != 0:
+        detail = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        await safe_edit(
+            status,
+            "❌ Playlist download failed."
+            + (f"\n{detail[:200]}" if detail else ""),
+        )
+    return proc.returncode
+
+
+async def on_playlist_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = PLAYLIST_CALLBACK_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    action, token = match.groups()
+    payload = load_playlist_session(token)
+    if not payload:
+        await q.answer("This playlist session has expired.", show_alert=True)
+        return
+    requester = str(payload.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This playlist belongs to someone else.", show_alert=True)
+        return
+    playlist = playlist_from_session(payload)
+    if not playlist_converter.matched_tracks(playlist):
+        await q.answer("No confident Qobuz/Tidal/Deezer matches.", show_alert=True)
+        return
+
+    status = q.message
+    result = payload.get("qobuz") or {}
+    if action == "dl":
+        await q.answer()
+        await status.edit_text(
+            f"⬇️ Downloading {len(playlist_converter.matched_tracks(playlist))} tracks"
+        )
+        await queue_playlist_download(update, context, playlist, token, status)
+        return
+
+    if not playlist_converter.qobuz_tracks(playlist):
+        await q.answer("No Qobuz matches to create a playlist.", show_alert=True)
+        return
+    if not result.get("url"):
+        try:
+            await status.edit_text("🎧 Creating private Qobuz playlist…")
+            result = await asyncio.to_thread(
+                playlist_converter.create_qobuz_playlist,
+                playlist,
+                f"{playlist.title} · {playlist.source.capitalize()} → Qobuz",
+            )
+            save_playlist_qobuz(token, result)
+            await q.answer()
+        except Exception as exc:
+            await q.answer("Qobuz playlist creation failed.", show_alert=True)
+            await status.edit_text(f"❌ Qobuz playlist creation failed.\n{type(exc).__name__}")
+            return
+    else:
+        await q.answer()
+
+    await status.edit_text(
+        f"🎧 {result.get('name') or playlist.title}\n"
+        f"{result.get('tracks', 0)} Qobuz tracks · private\n{result['url']}",
+        reply_markup=build_playlist_keyboard(token, playlist),
+    )
+
+
+def load_playlist_delivery(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(PLAYLIST_DELIVERY_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    files = [item for item in payload.get("files") or [] if os.path.isfile(item)]
+    if not files:
+        return None
+    payload["files"] = files
+    return payload
+
+
+async def _croc_store_file(file_path: str, token: str) -> tuple[str, str, str]:
+    """Upload through the Boxd croc worker, then fall back to local croc."""
+    if CROC_WORKER_URL:
+        if not CROC_WORKER_SECRET:
+            return "", "", "croc worker secret is not configured"
+        proc = await asyncio.create_subprocess_exec(
+            "curl",
+            "-sS",
+            "--max-time",
+            str(CROC_WORKER_TIMEOUT_SEC),
+            "-X",
+            "POST",
+            "-H",
+            f"X-Croc-Secret: {CROC_WORKER_SECRET}",
+            "-H",
+            f"X-Croc-Token: {token}",
+            "-H",
+            "Content-Type: application/octet-stream",
+            "--data-binary",
+            f"@{file_path}",
+            f"{CROC_WORKER_URL}/store",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=CROC_WORKER_TIMEOUT_SEC + 60
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return "", "", "croc worker timed out"
+        body = stdout.decode("utf-8", errors="replace").strip()
+        detail = stderr.decode("utf-8", errors="replace").strip()
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = {}
+        if proc.returncode == 0 and data.get("ok"):
+            browser = str(data.get("browser") or "")
+            cli = str(data.get("cli") or "")
+            if browser and cli:
+                return browser, cli, ""
+        error = str(data.get("error") or detail or body or "croc worker failed")
+        if not CROC_WORKER_FALLBACK:
+            return "", "", error[:500]
+        print(f"croc worker failed, falling back locally: {error[:200]}", flush=True)
+
+    log_dir = CROC_LOG_DIR
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    log_path = os.path.join(log_dir, f"croc-store-{token}.log")
+    try:
+        with open(log_path, "wb") as log_handle:
+            proc = await asyncio.create_subprocess_exec(
+                CROC_BIN,
+                "--yes",
+                "--ignore-stdin",
+                "store",
+                "--downloads",
+                "3",
+                "--expiration",
+                "1d",
+                file_path,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=CROC_UPLOAD_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+            await proc.wait()
+        except ProcessLookupError:
+            pass
+        return "", "", "croc upload timed out"
+    except OSError as exc:
+        return "", "", type(exc).__name__
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            output = handle.read()
+    except OSError:
+        output = ""
+    browser, stored_token = _croc_store_links(output)
+    if proc.returncode != 0 or not browser or not stored_token:
+        return "", "", "croc upload failed"
+    return browser, stored_token, ""
+
+
+async def deliver_playlist_croc(status, delivery: dict) -> None:
+    files = delivery.get("files") or []
+    token = str(delivery.get("token") or secrets.token_hex(6))
+    title = str(delivery.get("title") or "EchoDub playlist")
+    total = sum(os.path.getsize(path) for path in files if os.path.isfile(path))
+    if total > 1024 * 1024 * 1024:
+        await status.edit_text(
+            "❌ This playlist is over 1 GB, which is larger than a single croc store."
+        )
+        return
+
+    send_path = files[0]
+    if len(files) > 1:
+        await status.edit_text(f"📦 Zipping {len(files)} tracks…")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-") or "playlist"
+        zip_dir = CROC_TMP_DIR
+        os.makedirs(zip_dir, mode=0o700, exist_ok=True)
+        send_path = os.path.join(zip_dir, f"{token}-{safe}.zip")
+
+        def _zip() -> None:
+            with zipfile.ZipFile(send_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for index, path in enumerate(files, 1):
+                    zf.write(path, arcname=f"{index:02d} - {os.path.basename(path)}")
+
+        await asyncio.to_thread(_zip)
+        total = os.path.getsize(send_path)
+
+    await status.edit_text(
+        f"🔐 Encrypting and uploading {total / 1048576:.1f} MB to croc…"
+    )
+    browser, stored_token, error = await _croc_store_file(send_path, token)
+    if error or not browser:
+        await status.edit_text(
+            f"❌ Croc upload failed.\n{error[:300] or 'unknown error'}"
+        )
+        return
+
+    if len(files) > 1:
+        try:
+            os.remove(send_path)
+        except OSError:
+            pass
+
+    label = os.path.basename(send_path) if len(files) == 1 else f"{len(files)} tracks"
+    body = (
+        f"🔐 {label}\n"
+        f"{total / 1048576:.1f} MB · expires in 24 hours · 3 downloads\n\n"
+        f"{browser}"
+    )
+    if stored_token:
+        body += f"\n\nCLI token:\n{stored_token}"
+    await edit_or_send(status, body)
+
+
+async def deliver_playlist_telegram(status, delivery: dict) -> None:
+    files = delivery.get("files") or []
+    token = str(delivery.get("token") or secrets.token_hex(6))
+    marker = os.path.join(PLAYLIST_DELIVERY_DIR, f"{token}.marker")
+    os.makedirs(PLAYLIST_DELIVERY_DIR, mode=0o700, exist_ok=True)
+    with open(marker, "w", encoding="utf-8"):
+        pass
+    await status.edit_text(f"📱 Sending {len(files)} tracks to Telegram…")
+    env = subprocess_env_for_orpheus_dl(
+        requester_chat_id=int(delivery["chat_id"])
+        if str(delivery.get("chat_id") or "").lstrip("-").isdigit()
+        else None
+    )
+    env["ECHO_DUB_TELEGRAM_CHAT_ID"] = str(delivery.get("chat_id") or "")
+    env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+    env["ECHO_DUB_REQUESTER_USER_ID"] = str(delivery.get("requester_id") or "")
+    env["ECHO_DUB_FILE_MANIFEST"] = os.path.join(
+        PLAYLIST_DELIVERY_DIR, f"{token}.json"
+    )
+    env["ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE"] = "0"
+    env["SEND_DOWNLOAD_PREVIEW"] = "1"
+    proc = await asyncio.create_subprocess_exec(
+        "/usr/local/bin/music-telegram-post-download",
+        "orpheus",
+        "/srv/music",
+        marker,
+        str(delivery.get("title") or "EchoDub playlist"),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=TELEGRAM_DELIVERY_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        await status.edit_text("❌ Telegram delivery timed out.")
+        return
+    finally:
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+    if proc.returncode != 0:
+        detail = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        await status.edit_text(
+            "❌ Telegram delivery failed."
+            + (f"\n{detail[-300:]}" if detail else "")
+        )
+        return
+    await edit_or_send(status, f"✅ Sent {len(files)} tracks to Telegram.")
+
+
+async def on_playlist_delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = PLAYLIST_DELIVERY_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    action, token = match.groups()
+    delivery = load_playlist_delivery(token)
+    if not delivery:
+        await q.answer("This delivery has expired.", show_alert=True)
+        return
+    requester = str(delivery.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This playlist belongs to someone else.", show_alert=True)
+        return
+    await q.answer()
+    try:
+        if action == "z":
+            await deliver_playlist_croc(q.message, delivery)
+        else:
+            await deliver_playlist_telegram(q.message, delivery)
+    except Exception as exc:
+        await edit_or_send(
+            q.message, f"❌ Delivery failed.\n{type(exc).__name__}"
+        )
+
+
+def reset_inflight_croc_offers() -> None:
+    """A bot restart kills croc children; make those offers retryable."""
+    try:
+        names = os.listdir(CROC_OFFER_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(CROC_OFFER_DIR, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                offer = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if offer.get("status") == "uploading":
+            offer["status"] = "failed"
+            try:
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(offer, handle)
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+
+def load_croc_offer(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(CROC_OFFER_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def save_croc_offer(payload: dict) -> None:
+    token = str(payload.get("token") or "")
+    if not re.fullmatch(r"[0-9a-f]{12}", token):
+        return
+    try:
+        os.makedirs(CROC_OFFER_DIR, mode=0o700, exist_ok=True)
+        path = os.path.join(CROC_OFFER_DIR, f"{token}.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _croc_file_allowed(path: str) -> bool:
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    roots = ("/srv/music/", "/root/bots/echodubbot/")
+    return os.path.isfile(real) and any(real.startswith(root) for root in roots)
+
+
+def _croc_store_links(log_text: str) -> tuple[str, str]:
+    browser = ""
+    token = ""
+    match = re.search(r"https?://[^\s/]+/s/[^\s]+", log_text)
+    if match:
+        browser = match.group(0).strip()
+    match = re.search(r"croc-store-v1\.[^\s]+", log_text)
+    if match:
+        token = match.group(0).strip()
+    return browser, token
+
+
+async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = CROC_CALLBACK_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    action, token = match.groups()
+    offer = load_croc_offer(token)
+    if not offer:
+        await q.answer("This transfer offer has expired.", show_alert=True)
+        return
+    chat_id = str(offer.get("chat_id") or "")
+    requester = str(offer.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if chat_id and update.effective_chat and str(update.effective_chat.id) != chat_id:
+        await q.answer("This offer belongs to another chat.", show_alert=True)
+        return
+    if requester and user_id and requester != user_id:
+        await q.answer("This offer belongs to someone else.", show_alert=True)
+        return
+
+    if action == "n":
+        await q.answer("Skipped.")
+        try:
+            await q.edit_message_text(
+                f"Okay - {offer.get('base')} is still on the server, but was not sent."
+            )
+        except Exception:
+            pass
+        return
+
+    if offer.get("status") in {"uploading", "complete"}:
+        await q.answer("This transfer was already started.", show_alert=True)
+        return
+    file_path = str(offer.get("file") or "")
+    if not _croc_file_allowed(file_path):
+        await q.answer("The file is no longer available.", show_alert=True)
+        return
+    if not CROC_WORKER_URL and not os.access(CROC_BIN, os.X_OK):
+        await q.answer("croc is not installed on the server.", show_alert=True)
+        return
+
+    offer["status"] = "uploading"
+    save_croc_offer(offer)
+    await q.answer("Encrypting and uploading…")
+    status = q.message
+    try:
+        await status.edit_text("🔐 Encrypting and uploading to croc…")
+    except Exception:
+        pass
+
+    browser, stored_token, error = await _croc_store_file(file_path, token)
+    if error or not browser or not stored_token:
+        offer["status"] = "failed"
+        save_croc_offer(offer)
+        await status.edit_text(
+            f"❌ croc upload failed.\n{error[:300] or 'unknown error'}"
+        )
+        return
+
+    offer["status"] = "complete"
+    offer["stored_link"] = browser
+    offer["stored_token"] = stored_token
+    save_croc_offer(offer)
+    if offer.get("temp_zip"):
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+    await edit_or_send(
+        status,
+        "🔐 Encrypted croc link ready\n"
+        f"{offer.get('base')} · {int(offer.get('size') or 0) / 1048576:.1f} MB\n\n"
+        f"{browser}\n\n"
+        "CLI token:\n"
+        f"`{stored_token}`\n\n"
+        "Expires in 24 hours · 3 verified downloads."
+    )
 
 
 async def on_download_media_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3734,7 +4709,7 @@ async def on_download_media_callback(update: Update, context: ContextTypes.DEFAU
         with open(spek_path, "rb") as photo:
             sent = await q.message.reply_photo(
                 photo=photo,
-                caption=f"Spectrogram — {base}\nDisappears in 60 seconds.",
+                caption=f"Spectrogram - {base}\nDisappears in 60 seconds.",
             )
         asyncio.create_task(_delete_message_later(sent, 60))
     except Exception:
@@ -4099,7 +5074,8 @@ async def on_search_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
         except Exception as exc:  # noqa: BLE001
             await q.answer("Search failed.", show_alert=True)
-            await q.message.reply_text(f"Search failed: {exc}")
+            print(f"search callback failed: {type(exc).__name__}", flush=True)
+            await q.message.reply_text("Search failed. Try again in a moment.")
         return
 
     if data.startswith("qs:flt:"):
@@ -4125,7 +5101,8 @@ async def on_search_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
         except Exception as exc:  # noqa: BLE001
             await q.answer("Search failed.", show_alert=True)
-            await q.message.reply_text(f"Search failed: {exc}")
+            print(f"search callback failed: {type(exc).__name__}", flush=True)
+            await q.message.reply_text("Search failed. Try again in a moment.")
         return
 
     if data.startswith("qs:pick:"):
@@ -4207,7 +5184,8 @@ async def on_search_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
         except Exception as exc:  # noqa: BLE001
             await q.answer("Search failed.", show_alert=True)
-            await q.message.reply_text(f"Search failed: {exc}")
+            print(f"search callback failed: {type(exc).__name__}", flush=True)
+            await q.message.reply_text("Search failed. Try again in a moment.")
         return
 
     if data.startswith("qs:ok:"):
@@ -4278,9 +5256,9 @@ async def on_search_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if token == str(pending.get("token", "")):
             context.chat_data.pop("pending_pick", None)
             body = (
-                f"❌ Cancelled — not queued.\n{pick_title}"
+                f"❌ Cancelled - not queued.\n{pick_title}"
                 if pick_title
-                else "❌ Cancelled — not queued."
+                else "❌ Cancelled - not queued."
             )
         else:
             body = "ℹ️ This prompt was already used or expired. Buttons cleared."
@@ -4453,8 +5431,8 @@ async def on_admin_confirm_callback(update: Update, context: ContextTypes.DEFAUL
         )
         msg = f"Purged history (backup: {os.path.basename(backup)})."
     elif action == "delete":
-        path = str(payload.get("path") or "").strip()
-        if not path.startswith("/srv/music/"):
+        path = safe_music_delete_path(str(payload.get("path") or ""))
+        if not path:
             ok = False
             msg = "Delete rejected: path outside /srv/music/"
         elif not os.path.exists(path):
@@ -4506,7 +5484,7 @@ async def on_admin_confirm_callback(update: Update, context: ContextTypes.DEFAUL
                     ok, msg = (
                         False,
                         detail
-                        + " .env updated on disk; restart scheduling failed — run: sudo systemctl restart echodubbot",
+                        + " .env updated on disk; restart scheduling failed - run: sudo systemctl restart echodubbot",
                     )
     else:
         ok = False
@@ -4614,6 +5592,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url, title = extract_url_and_title(text)
+    if url and playlist_converter.detect(url):
+        await queue_playlist_link(update, context, url, title=title)
+        return
     if url and ORPHEUS_DL_ENABLED and is_spotify_url(url):
         await queue_spotify_dl(update, context, title=title, url=url)
         return
@@ -4847,7 +5828,7 @@ async def refreshui_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     await update.message.reply_text(
-        "Menu refreshed. Sticky buttons cleared — use /queue, /dl, or /start. Send /help for the short guide.",
+        "Menu refreshed. Sticky buttons cleared - use /queue, /dl, or /start. Send /help for the short guide.",
         reply_markup=clear_reply_keyboard(),
     )
 
@@ -4862,29 +5843,41 @@ async def post_init(application: Application) -> None:
         BotCommandScopeAllChatAdministrators(),
     ]
     for scope in scopes:
-        await application.bot.delete_my_commands(scope=scope)
-        await application.bot.set_my_commands(commands, scope=scope)
+        try:
+            await application.bot.delete_my_commands(scope=scope)
+            await application.bot.set_my_commands(commands, scope=scope)
+        except Exception as exc:
+            print(f"menu scope update failed: {type(exc).__name__}", flush=True)
     for raw_id in effective_allowed_ids():
         try:
             chat_id = int(raw_id)
         except ValueError:
             continue
-        await application.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=chat_id))
-        # USER_MANAGER_IDS members get manager menu; others get member menu.
-        # DevTools is per-VPS preference; when ON, expand to full operator list.
-        is_manager = bool(USER_MANAGER_IDS) and str(chat_id) in USER_MANAGER_IDS
-        await application.bot.set_my_commands(
-            build_bot_command_list(manager=is_manager),
-            scope=BotCommandScopeChat(chat_id=chat_id),
-        )
-        if chat_id > 0:
-            await application.bot.set_chat_menu_button(
-                chat_id=chat_id, menu_button=MenuButtonCommands()
+        try:
+            await application.bot.delete_my_commands(
+                scope=BotCommandScopeChat(chat_id=chat_id)
             )
-    await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+            # USER_MANAGER_IDS members get manager menu; others get member menu.
+            # DevTools is per-VPS preference; when ON, expand to full operator list.
+            is_manager = bool(USER_MANAGER_IDS) and str(chat_id) in USER_MANAGER_IDS
+            await application.bot.set_my_commands(
+                build_bot_command_list(manager=is_manager),
+                scope=BotCommandScopeChat(chat_id=chat_id),
+            )
+            if chat_id > 0:
+                await application.bot.set_chat_menu_button(
+                    chat_id=chat_id, menu_button=MenuButtonCommands()
+                )
+        except Exception as exc:
+            print(f"menu chat update failed: {type(exc).__name__}", flush=True)
+    try:
+        await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as exc:
+        print(f"menu button update failed: {type(exc).__name__}", flush=True)
 
 
 async def main():
+    reset_inflight_croc_offers()
     if not TOKEN:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
 
@@ -4941,6 +5934,18 @@ async def main():
     )
     app.add_handler(
         CallbackQueryHandler(on_download_media_callback, pattern=r"^dlm:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_croc_callback, pattern=r"^croc:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_playlist_delivery_callback, pattern=r"^pld:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_playlist_choice_callback, pattern=r"^plc:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_playlist_callback, pattern=r"^pl:")
     )
     app.add_handler(CallbackQueryHandler(on_home_callback, pattern=r"^home:"))
     app.add_handler(CallbackQueryHandler(on_admin_panel_callback, pattern=r"^admin:"))

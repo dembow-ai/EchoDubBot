@@ -1,0 +1,16 @@
+[Unit]
+Description=EchoDub croc upload worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=boxd
+Group=boxd
+EnvironmentFile=/etc/echodub-croc-worker.env
+ExecStart=/usr/bin/python3 /opt/echodub-croc-worker/echodub-croc-worker.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

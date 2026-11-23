@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Download a resolved playlist from Qobuz/Tidal/Deezer in one background job.
+#
+# Usage: music-playlist-dl /path/to/manifest.json "Playlist title"
+# Manifest: {"tracks":[{"service":"qobuz|tidal|deezer","url":"...","title":"..."}]}
+#
+# Env: ECHO_DUB_TELEGRAM_CHAT_ID, ECHO_DUB_STATUS_MESSAGE_ID,
+#      ECHO_DUB_REQUESTER_USER_ID, ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS
+set -euo pipefail
+
+MANIFEST="${1:-}"
+TITLE="${2:-playlist}"
+[[ -f "$MANIFEST" ]] || { echo "manifest missing: $MANIFEST" >&2; exit 2; }
+[[ -f /root/bots/echodubbot/.env ]] || { echo "bot env missing" >&2; exit 3; }
+
+MUSIC_HOME="/srv/music"
+OUT_DIR="$MUSIC_HOME/orpheus"
+ORPHEUS_HOME="${ORPHEUS_HOME:-/root/apps/orpheusdl}"
+RIP="/root/apps/streamrip/.venv/bin/rip"
+STATUS_HELPER="/usr/local/bin/music-telegram-status"
+LOG_DIR="$MUSIC_HOME/logs"
+DELIVERY_DIR="${ECHO_DUB_DELIVERY_DIR:-/root/bots/echodubbot/playlist_deliveries}"
+mkdir -p "$OUT_DIR" "$LOG_DIR" "$DELIVERY_DIR"
+chmod 700 "$DELIVERY_DIR" 2>/dev/null || true
+BOT_TOKEN=""
+if [[ -f /root/bots/echodubbot/.env ]]; then
+  BOT_TOKEN="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN[[:space:]]*=[[:space:]]*//p' /root/bots/echodubbot/.env | head -1 | tr -d '\"\r' | tr -d "\047")"
+fi
+export BOT_TOKEN DELIVERY_DIR
+TS="$(date +%Y%m%d-%H%M%S)"
+SAFE="$(printf "%s" "$TITLE" | tr -cs "A-Za-z0-9._-" "-" | sed "s/^-*//; s/-*$//")"
+LOG="$LOG_DIR/${TS}_${SAFE:-playlist}.log"
+
+items="$(/usr/bin/python3 - "$MANIFEST" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for item in data.get("tracks") or []:
+    service = str(item.get("service") or "").strip().lower()
+    url = str(item.get("url") or "").strip()
+    title = str(item.get("title") or "").replace("\t", " ").replace("\n", " ")
+    if service and url:
+        print(f"{service}\t{url}\t{title}")
+PY
+)"
+COUNT="$(printf "%s\n" "$items" | sed '/^$/d' | wc -l | tr -d ' ')"
+[[ "$COUNT" -gt 0 ]] || { echo "no tracks to download" >&2; exit 4; }
+
+export ECHO_DUB_TELEGRAM_CHAT_ID ECHO_DUB_STATUS_MESSAGE_ID ECHO_DUB_REQUESTER_USER_ID
+export ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS
+export MUSIC_CONVERT_AIFF=0 ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE=0 SEND_DOWNLOAD_PREVIEW=1
+
+nohup /bin/bash -c '
+  set -uo pipefail
+  MANIFEST="$1"; TITLE="$2"; COUNT="$3"; LOG="$4"; OUT_DIR="$5"; RIP="$6"; ORPHEUS_HOME="$7"; STATUS_HELPER="$8"
+  exec >>"$LOG" 2>&1
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] playlist-dl start title=$TITLE count=$COUNT"
+  MARKER=$(mktemp /tmp/music-playlist-marker.XXXXXX)
+  touch "$MARKER"
+  trap "rm -f \"$MARKER\"" EXIT
+
+  ok=0; failed=0; index=0
+  while IFS=$'"'"'\t'"'"' read -r service url item_title; do
+    [[ -n "${service:-}" && -n "${url:-}" ]] || continue
+    index=$((index + 1))
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [$index/$COUNT] $service $url $item_title"
+    if [[ -x "$STATUS_HELPER" && -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" ]]; then
+      "$STATUS_HELPER" edit "⬇️ Playlist · $index/$COUNT · ${item_title:-$TITLE}" || true
+    fi
+    if [[ "$service" == "qobuz" && -x "$RIP" ]]; then
+      "$RIP" --config-path /root/.config/streamrip/config.toml --no-progress -f "$OUT_DIR" url "$url"
+    else
+      ( cd "$ORPHEUS_HOME" && ./orpheus.sh --no-progress -o "$OUT_DIR" "$url" )
+    fi
+    rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      ok=$((ok + 1))
+    else
+      failed=$((failed + 1))
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] failed [$index] rc=$rc $url"
+    fi
+    sleep 1
+  done < <(/usr/bin/python3 - "$MANIFEST" <<'"'"'PY'"'"'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for item in data.get("tracks") or []:
+    service = str(item.get("service") or "").strip().lower()
+    url = str(item.get("url") or "").strip()
+    title = str(item.get("title") or "").replace("\t", " ").replace("\n", " ")
+    if service and url:
+        print(f"{service}\t{url}\t{title}")
+PY
+)
+
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] downloads finished ok=$ok failed=$failed"
+
+  DELIVERY_OK=0
+  if [[ "${ECHO_DUB_DELIVERY_ASK:-1}" == "1" && "$ok" -gt 0 && -n "${BOT_TOKEN:-}" ]]; then
+    read -r DCOUNT DSIZE DTOKEN DPAYLOAD < <(/usr/bin/python3 - "$MARKER" "$OUT_DIR" "$TITLE" "$ECHO_DUB_TELEGRAM_CHAT_ID" "$ECHO_DUB_REQUESTER_USER_ID" "$DELIVERY_DIR" <<'PY'
+import json, os, secrets, sys
+from pathlib import Path
+
+marker, root, title, chat, requester, outdir = sys.argv[1:7]
+marker_mtime = Path(marker).stat().st_mtime
+root_path = Path(root)
+outdir = Path(outdir)
+exts = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".aiff"}
+files = []
+for dirpath, _, names in os.walk(root_path):
+    for name in names:
+        path = Path(dirpath) / name
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if path.suffix.lower() in exts and stat.st_size > 0 and stat.st_mtime >= marker_mtime - 1:
+            files.append(path)
+files.sort(key=lambda item: (item.stat().st_mtime, str(item)))
+if not files:
+    print("0 0 - -")
+    raise SystemExit(0)
+total = sum(item.stat().st_size for item in files)
+token = os.environ.get("ECHO_DUB_DELIVERY_TOKEN", "").strip()
+if not token or len(token) != 12:
+    token = secrets.token_hex(6)
+outdir.mkdir(parents=True, exist_ok=True)
+for old in list(outdir.glob("*")):
+    try:
+        if old.is_file() and old.stat().st_mtime < __import__("time").time() - 172800:
+            old.unlink()
+    except OSError:
+        pass
+manifest = outdir / f"{token}.json"
+manifest.write_text(json.dumps({
+    "token": token,
+    "title": title,
+    "chat_id": str(chat),
+    "requester_id": str(requester or ""),
+    "files": [str(path) for path in files],
+    "size": total,
+}))
+manifest.chmod(0o600)
+payload = outdir / f"{token}.payload.json"
+payload.write_text(json.dumps({
+    "chat_id": str(chat),
+    "text": f"✅ Downloaded {len(files)} tracks · {total/1048576:.1f} MB\n\nHow do you want them delivered?",
+    "reply_markup": {"inline_keyboard": [[
+        {"text": "📦 Zip + croc", "callback_data": f"pld:z:{token}"},
+        {"text": "📱 Telegram", "callback_data": f"pld:t:{token}"},
+    ]]},
+}))
+payload.chmod(0o600)
+print(len(files), total, token, payload)
+PY
+)
+    if [[ "${DCOUNT:-0}" -gt 0 && -f "${DPAYLOAD:-}" ]]; then
+      if curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+          -H "Content-Type: application/json" \
+          --data-binary "@${DPAYLOAD}" >/dev/null; then
+        DELIVERY_OK=1
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] delivery prompt sent token=$DTOKEN count=$DCOUNT size=$DSIZE"
+      else
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] delivery prompt failed token=$DTOKEN"
+      fi
+      rm -f "$DPAYLOAD" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "$DELIVERY_OK" -eq 1 ]]; then
+    PREVIEW_RC=0
+  elif [[ "${ECHO_DUB_DELIVERY_ASK:-1}" != "1" && "$ok" -gt 0 && -x /usr/local/bin/music-telegram-post-download ]]; then
+    /usr/local/bin/music-telegram-post-download orpheus "$(dirname "$OUT_DIR")" "$MARKER" "$TITLE"
+    PREVIEW_RC=$?
+  else
+    PREVIEW_RC=3
+  fi
+
+  if [[ -x "$STATUS_HELPER" && -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" ]]; then
+    if [[ "$PREVIEW_RC" -eq 0 ]]; then
+      "$STATUS_HELPER" delete || true
+    elif [[ "$ok" -eq 0 ]]; then
+      "$STATUS_HELPER" edit "❌ Playlist download failed · $TITLE" || true
+    else
+      "$STATUS_HELPER" edit "Downloaded $ok track(s) · $failed failed\nDelivery may be incomplete." || true
+    fi
+  fi
+  [[ "$PREVIEW_RC" -eq 0 ]] && exit 0
+  [[ "$ok" -gt 0 ]] && exit 0
+  exit 1
+' _ "$MANIFEST" "$TITLE" "$COUNT" "$LOG" "$OUT_DIR" "$RIP" "$ORPHEUS_HOME" "$STATUS_HELPER" >/dev/null 2>&1 &
+
+PID=$!
+echo "queued pid=$PID"
+echo "log=$LOG"
+echo "count=$COUNT"

@@ -432,6 +432,109 @@ class TelegramUxHelperTests(unittest.TestCase):
         self.assertIn("[orpheus]", text)
 
 
+class CrocOfferTests(unittest.TestCase):
+    def test_parses_stored_browser_link_and_cli_token(self):
+        bot = load_bot_module()
+        text = (
+            "Browser link:\n"
+            "    https://getcroc.com/s/AbCdEf123#v1.xyzTOKEN\n\n"
+            "CLI recipient:\n"
+            "    croc-store-v1.aHR0cHM6Ly9nZXRjcm9jLmNvbQ.AbCdEf123.xyzTOKEN\n"
+        )
+        browser, token = bot._croc_store_links(text)
+        self.assertEqual(browser, "https://getcroc.com/s/AbCdEf123#v1.xyzTOKEN")
+        self.assertTrue(token.startswith("croc-store-v1."))
+
+    def test_parses_self_hosted_browser_link(self):
+        bot = load_bot_module()
+        browser, token = bot._croc_store_links(
+            "Browser link: https://croc-files.example.boxd.sh/s/AbCd#v1.key\n"
+            "CLI recipient: croc-store-v1.abc.def\n"
+        )
+        self.assertEqual(browser, "https://croc-files.example.boxd.sh/s/AbCd#v1.key")
+        self.assertEqual(token, "croc-store-v1.abc.def")
+
+    def test_oversize_offer_uses_send_and_dismiss_buttons(self):
+        # The shell helper builds this callback shape; ensure the bot regex accepts it.
+        bot = load_bot_module()
+        self.assertIsNotNone(bot.CROC_CALLBACK_RE.match("croc:s:abcdef123456"))
+        self.assertIsNotNone(bot.CROC_CALLBACK_RE.match("croc:n:abcdef123456"))
+
+
+class DeletePathTests(unittest.TestCase):
+    def test_rejects_root_and_traversal(self):
+        bot = load_bot_module()
+        self.assertEqual(bot.safe_music_delete_path("/srv/music"), "")
+        self.assertEqual(bot.safe_music_delete_path("/srv/music/../etc"), "")
+        self.assertEqual(bot.safe_music_delete_path("/srv/music/../../root"), "")
+
+    def test_accepts_child_path(self):
+        bot = load_bot_module()
+        self.assertEqual(
+            bot.safe_music_delete_path("/srv/music/orpheus/Track.flac"),
+            "/srv/music/orpheus/Track.flac",
+        )
+
+
+class PlaylistReviewTests(unittest.TestCase):
+    def test_uncertain_track_gets_four_song_title_buttons(self):
+        import playlist_converter as pc
+
+        bot = load_bot_module()
+        artists = ["Artist"] * 4
+        candidates = [
+            {
+                "service": "tidal",
+                "id": str(i),
+                "url": f"https://tidal.com/browse/track/{i}",
+                "title": f"Song {i}",
+                "artist": artists[i],
+                "score": 0.8,
+            }
+            for i in range(4)
+        ]
+        track = pc.Track(
+            position=1,
+            title="Song",
+            artist="Artist",
+            match_status="uncertain",
+            candidates=candidates,
+        )
+        playlist = pc.Playlist(
+            source="spotify", kind="playlist", title="Mix", url="u", tracks=[track]
+        )
+        text, keyboard, chosen = bot.build_playlist_review("a" * 12, playlist)
+        self.assertIn("Source: Artist - Song", text)
+        self.assertEqual(chosen, track)
+        buttons = keyboard.inline_keyboard
+        self.assertEqual(len(buttons), 4)
+        self.assertEqual([row[0].text for row in buttons], [f"Song {i}" for i in range(4)])
+        self.assertEqual(buttons[0][0].callback_data, f"plc:{'a'*12}:1:0")
+
+    def test_keyboard_hides_qobuz_action_when_only_tidal_matches(self):
+        import playlist_converter as pc
+
+        bot = load_bot_module()
+        track = pc.Track(
+            position=1,
+            title="Song",
+            artist="Artist",
+            match_status="matched",
+            target_service="tidal",
+            target_id="1",
+            target_url="https://tidal.com/browse/track/1",
+        )
+        playlist = pc.Playlist(
+            source="spotify", kind="playlist", title="Mix", url="u", tracks=[track]
+        )
+        keyboard = bot.build_playlist_keyboard("b" * 12, playlist)
+        labels = [button.text for row in keyboard.inline_keyboard for button in row]
+        self.assertEqual(labels, ["⬇️ Download all"])
+        summary = bot.build_playlist_summary(playlist)
+        self.assertIn("Tidal 1", summary)
+        self.assertIn("Qobuz 0", summary)
+
+
 class DeliveryOrderTests(unittest.TestCase):
     def test_unavailable_reply_contains_purchase_links(self):
         bot = load_bot_module()
