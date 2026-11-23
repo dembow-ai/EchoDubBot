@@ -56,11 +56,24 @@ def _from_filename(path: Path) -> tuple[str, str]:
     return "", stem
 
 
+def _normalise(value: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).split())
+
+
+def _pick(existing: str, parsed: str) -> str:
+    """Prefer the filename when the current tag is unrelated to it."""
+    if not existing:
+        return parsed
+    if parsed and _normalise(parsed) not in _normalise(existing):
+        return parsed
+    return existing
+
+
 def _tags(path: Path) -> dict[str, str]:
     current = _probe(path)
     parsed_artist, parsed_title = _from_filename(path)
-    title = current.get("title") or parsed_title
-    artist = current.get("artist") or parsed_artist
+    title = _pick(current.get("title") or "", parsed_title)
+    artist = _pick(current.get("artist") or "", parsed_artist)
     album = current.get("album") or ""
     track = current.get("track") or ""
     date = current.get("date") or current.get("year") or ""
