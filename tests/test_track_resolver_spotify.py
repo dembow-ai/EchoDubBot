@@ -50,6 +50,40 @@ class SpotifyMetadataTests(unittest.TestCase):
         self.assertIsNone(track_resolver.spotify_metadata("https://tidal.com/track/1"))
 
 
+class PurchaseLinkTests(unittest.TestCase):
+    def test_exact_apple_match_becomes_purchase_link(self):
+        hit = {
+            "artist": "Portway",
+            "title": "Iridium",
+            "purchase_url": "https://music.apple.com/us/album/iridium/1810085279?i=1810085281",
+        }
+        with mock.patch.object(track_resolver, "itunes_search", return_value=[hit]), mock.patch.object(
+            track_resolver, "_get", return_value=None
+        ), mock.patch.dict(track_resolver.os.environ, {}, clear=True):
+            links = track_resolver.purchase_links("Portway", "Iridium")
+        self.assertEqual(
+            links,
+            [
+                {
+                    "provider": "Apple Music",
+                    "url": "https://music.apple.com/us/album/iridium/1810085279?i=1810085281",
+                }
+            ],
+        )
+
+    def test_wrong_track_apple_match_is_ignored(self):
+        hit = {
+            "artist": "Different Artist",
+            "title": "Iridium",
+            "purchase_url": "https://music.apple.com/wrong",
+        }
+        with mock.patch.object(track_resolver, "itunes_search", return_value=[hit]), mock.patch.object(
+            track_resolver, "_get", return_value=None
+        ), mock.patch.dict(track_resolver.os.environ, {}, clear=True):
+            links = track_resolver.purchase_links("Portway", "Iridium")
+        self.assertEqual(links, [])
+
+
 class StreamripResultMappingTests(unittest.TestCase):
     def test_verified_qobuz_match_becomes_canonical_url(self):
         result = {

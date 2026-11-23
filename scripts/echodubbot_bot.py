@@ -46,6 +46,9 @@ USER_MANAGER_IDS = {x.strip() for x in USER_MANAGER_IDS_RAW.split(",") if x.stri
 INCO_API_KEY = os.getenv("INCO_API_KEY", "").strip()
 INCO_BASE_URL = os.getenv("INCO_BASE_URL", "https://api.inco.ai/v1").rstrip("/")
 INCO_INTENT_MODEL = os.getenv("INCO_INTENT_MODEL", "glm-5.3-flash").strip()
+INCO_JUDGEMENT_MODEL = os.getenv(
+    "INCO_JUDGEMENT_MODEL", "glm-5.3-flash"
+).strip()
 FIREWORKS_API_KEY = os.getenv("FIREWORKS_API_KEY", "").strip()
 FIREWORKS_BASE_URL = os.getenv(
     "FIREWORKS_BASE_URL", "https://api.fireworks.ai/inference/v1"
@@ -1623,16 +1626,19 @@ async def queue_spotify_dl(
     )
     if not download_url:
         known = label or title or "that Spotify link"
-        detail = str(result.get("detail") or "").strip()
-        if detail:
-            reason = detail
-        elif result.get("status") == "not_found":
-            reason = "No catalog match was found."
-        else:
-            reason = "No enabled lossless catalog has this track."
-        await note.edit_text(
-            f"Spotify could not be downloaded.\n{known}\n{reason}"
+        measure_artist = str(result.get("artist") or spotify.get("artist") or "").strip()
+        measure_title = str(result.get("title") or spotify.get("title") or "").strip()
+        links = await asyncio.to_thread(
+            track_resolver.purchase_links, measure_artist, measure_title
         )
+        if links:
+            lines = [f"{known}", "Not available on Qobuz. Purchase:"]
+            lines.extend(f"• {item['provider']} — {item['url']}" for item in links)
+            await note.edit_text("\n".join(lines))
+        else:
+            detail = str(result.get("detail") or "").strip()
+            reason = detail or "No Qobuz release or purchase link was found."
+            await note.edit_text(f"{known}\nNot available on Qobuz.\n{reason}")
         return 1
 
     await note.edit_text(f"Spotify → {source.capitalize()} · {label}")

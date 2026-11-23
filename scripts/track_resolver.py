@@ -136,6 +136,7 @@ def itunes_search(artist: str, title: str) -> list[dict]:
                 "isrc": "",
                 "id": str(t.get("trackId", "")),
                 "release_date": (t.get("releaseDate") or "")[:10],
+                "purchase_url": (t.get("trackViewUrl") or "").strip(),
             }
         )
     return out
@@ -321,6 +322,88 @@ def spotify_metadata(url: str) -> dict | None:
         "duration": duration_sec,
         "release_date": ((entity.get("releaseDate") or {}).get("isoString") or "")[:10],
     }
+
+
+def purchase_links(artist: str, title: str, *, limit: int = 4) -> list[dict]:
+    """Return verified purchase/download pages for an otherwise undownloadable track."""
+    links: list[dict] = []
+    seen: set[str] = set()
+
+    def add(provider: str, url: str) -> None:
+        url = (url or "").strip()
+        if not url or url in seen or len(links) >= limit:
+            return
+        seen.add(url)
+        links.append({"provider": provider, "url": url})
+
+    for hit in itunes_search(artist, title):
+        if sim(artist, hit["artist"]) >= 0.86 and sim(title, hit["title"]) >= 0.86:
+            add("Apple Music", hit.get("purchase_url", ""))
+
+    if artist and title:
+        query = urllib.parse.quote(f'artist:"{artist}" AND recording:"{title}"')
+        data = _get(
+            f"https://musicbrainz.org/ws/2/recording?query={query}&fmt=json&limit=3"
+            "&inc=releases"
+        )
+        for recording in (data or {}).get("recordings", [])[:2]:
+            if sim(recording.get("title", ""), title) < 0.86:
+                continue
+            credits = [
+                credit.get("artist", {}).get("name", "")
+                for credit in recording.get("artist-credit", [])
+                if isinstance(credit, dict)
+            ]
+            if not any(sim(artist, name) >= 0.86 for name in credits if name):
+                continue
+            for release in (recording.get("releases") or [])[:2]:
+                time.sleep(0.8)
+                detail = _get(
+                    f"https://musicbrainz.org/ws/2/release/{release.get('id')}"
+                    "?fmt=json&inc=url-rels"
+                )
+                for rel in (detail or {}).get("relations", []):
+                    relation_type = (rel.get("type") or "").lower()
+                    if relation_type not in {
+                        "purchase for download",
+                        "purchase for mail-order",
+                    }:
+                        continue
+                    url = (rel.get("url") or {}).get("resource", "")
+                    host = urllib.parse.urlparse(url).netloc.lower()
+                    provider = "Bandcamp" if "bandcamp.com" in host else "Purchase"
+                    add(provider, url)
+
+    exa_key = os.getenv("EXA_API_KEY", "").strip()
+    if exa_key and len(links) < limit:
+        payload = json.dumps(
+            {
+                "query": f'buy lossless FLAC "{artist}" "{title}" Bandcamp',
+                "numResults": 5,
+                "type": "auto",
+            }
+        ).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                "https://api.exa.ai/search",
+                data=payload,
+                headers={"x-api-key": exa_key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+                results = json.load(response).get("results", [])
+            for result in results:
+                url = (result.get("url") or "").strip()
+                parsed = urllib.parse.urlparse(url)
+                if (
+                    parsed.netloc.lower().endswith("bandcamp.com")
+                    and ("/track/" in parsed.path or "/album/" in parsed.path)
+                ):
+                    add("Bandcamp", url)
+        except Exception as exc:
+            print(f"  ! exa purchase search: {type(exc).__name__}", file=sys.stderr)
+
+    return links
 
 
 def parse_query(raw: str) -> tuple[str, str]:
