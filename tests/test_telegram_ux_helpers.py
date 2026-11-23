@@ -466,6 +466,11 @@ class DeliveryOrderTests(unittest.TestCase):
         self.assertIn("music-telegram-status delete", script)
         self.assertIn("music-telegram-status edit", script)
 
+    def test_duplicate_download_reuses_existing_track(self):
+        script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
+        self.assertIn("find_existing_audio", script)
+        self.assertIn("reusing existing", script)
+
     def test_streamrip_provider_uses_shared_audio_output(self):
         script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
         self.assertIn('streamrip) ROOT="$MUSIC_HOME/orpheus"', script)

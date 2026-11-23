@@ -110,6 +110,8 @@ nohup /bin/bash -c '
   if [[ -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" && -x /usr/local/bin/music-telegram-status ]]; then
     if [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 0 ]]; then
       /usr/local/bin/music-telegram-status delete || true
+    elif [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 4 ]]; then
+      /usr/local/bin/music-telegram-status edit "Already downloaded · ${TITLE:-track}\nNo saved file matched this request." || true
     elif [[ "$RC" -eq 0 ]]; then
       /usr/local/bin/music-telegram-status edit "Downloaded · ${TITLE:-track}\nDelivery failed; file is saved on the server." || true
     else

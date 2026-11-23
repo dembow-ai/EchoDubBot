@@ -82,14 +82,42 @@ case "$PROVIDER" in
 esac
 [[ -d "$ROOT" ]] || { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: missing $ROOT"; exit 3; }
 
+
+normalize_media_name() {
+  printf "%s" "$1" | tr "[:upper:]" "[:lower:]"     | sed -E 's/\.(flac|mp3|m4a|aac|ogg|opus|aiff)$//'     | sed -E 's/[^a-z0-9]+/ /g; s/^ +//; s/ +$//'
+}
+
+# Deduplicated downloads return "already exists" without producing a new file.
+# Re-send the exact existing track rather than reporting a delivery failure.
+find_existing_audio() {
+  local title want f norm
+  title="${JOB_TITLE:-}"
+  want="$(normalize_media_name "$title")"
+  [[ -n "$want" ]] || return 1
+  while IFS= read -r f; do
+    norm="$(normalize_media_name "$(basename "$f")")"
+    if [[ "$norm" == "$want" ]]; then
+      printf "%s\n" "$f"
+      return 0
+    fi
+  done < <(find "$ROOT" -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.aac' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.aiff' \) 2>/dev/null | sort -r)
+  return 1
+}
+
 if [[ "$strict" -eq 1 ]]; then
   mapfile -t CANDS < <(
     find "$ROOT" -type f -name "*.aiff" \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
       | sort -Vu || true
   )
   if [[ ${#CANDS[@]} -eq 0 ]]; then
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — no new .aiff after marker (conversion may have failed or not run)"
-    exit 3
+    existing="$(find_existing_audio || true)"
+    if [[ -n "$existing" && -f "$existing" && "${existing,,}" == *.aiff ]]; then
+      CANDS=("$existing")
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: reusing existing $(basename "$existing")"
+    else
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — no new .aiff after marker (conversion may have failed or not run)"
+      exit 3
+    fi
   fi
 else
   mapfile -t CANDS < <(
@@ -103,8 +131,14 @@ else
     )
   fi
   if [[ ${#CANDS[@]} -eq 0 ]]; then
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no new audio files found for this job"
-    exit 3
+    existing="$(find_existing_audio || true)"
+    if [[ -n "$existing" && -f "$existing" ]]; then
+      CANDS=("$existing")
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: reusing existing $(basename "$existing")"
+    else
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no new or matching existing audio found for this job"
+      exit 4
+    fi
   fi
 fi
 
