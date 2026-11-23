@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Copy existing Orpheus service auth into Streamrip without printing secrets."""
+from __future__ import annotations
+
+import json
+import os
+import pickle
+from pathlib import Path
+
+import tomlkit
+
+ORPHEUS_HOME = Path(os.getenv("ORPHEUS_HOME", "/root/apps/orpheusdl"))
+STREAMRIP_CONFIG = Path(
+    os.getenv("STREAMRIP_CONFIG", str(Path.home() / ".config/streamrip/config.toml"))
+)
+
+
+def _expiry_timestamp(value) -> float:
+    if hasattr(value, "timestamp"):
+        return float(value.timestamp())
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def main() -> int:
+    settings = json.loads((ORPHEUS_HOME / "config/settings.json").read_text())
+    modules = settings.get("modules", {})
+    with (ORPHEUS_HOME / "config/loginstorage.bin").open("rb") as f:
+        logins = pickle.load(f).get("modules", {})
+
+    STREAMRIP_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if STREAMRIP_CONFIG.exists():
+        document = tomlkit.parse(STREAMRIP_CONFIG.read_text())
+    else:
+        raise SystemExit(f"Create Streamrip's default config first: {STREAMRIP_CONFIG}")
+
+    available = []
+    deezer = modules.get("deezer", {})
+    deezer_login = (logins.get("deezer", {}).get("sessions", {}) or {}).get("default", {})
+    deezer_custom = deezer_login.get("custom_data", {}) or {}
+    deezer_hashes = deezer_login.get("hashes", {}) or {}
+    arl = deezer_custom.get("arl") or deezer.get("arl") or deezer_hashes.get("arl") or ""
+    if arl:
+        document["deezer"]["arl"] = arl
+        document["deezer"]["quality"] = 2
+        available.append("deezer")
+
+    tidal_sessions = (
+        logins.get("tidal", {})
+        .get("sessions", {})
+        .get("default", {})
+        .get("custom_data", {})
+        .get("sessions", {})
+    )
+    tidal_candidates = [
+        row for row in tidal_sessions.values()
+        if isinstance(row, dict) and row.get("access_token") and row.get("refresh_token")
+    ]
+    if tidal_candidates:
+        tidal = max(tidal_candidates, key=lambda row: _expiry_timestamp(row.get("expires")))
+        document["tidal"]["access_token"] = tidal["access_token"]
+        document["tidal"]["refresh_token"] = tidal["refresh_token"]
+        document["tidal"]["token_expiry"] = str(_expiry_timestamp(tidal.get("expires")))
+        document["tidal"]["user_id"] = str(tidal.get("user_id") or "")
+        document["tidal"]["country_code"] = tidal.get("country_code") or "US"
+        document["tidal"]["quality"] = 3
+        available.append("tidal")
+
+    qobuz = modules.get("qobuz", {})
+    email = qobuz.get("username") or ""
+    password = qobuz.get("password") or ""
+    app_id = qobuz.get("app_id") or ""
+    secrets = [qobuz["app_secret"]] if qobuz.get("app_secret") else []
+    if email and password and app_id and secrets:
+        document["qobuz"]["use_auth_token"] = False
+        document["qobuz"]["email_or_userid"] = email
+        document["qobuz"]["password_or_token"] = password
+        document["qobuz"]["app_id"] = app_id
+        document["qobuz"]["secrets"] = secrets
+        document["qobuz"]["quality"] = 3
+        available.append("qobuz")
+
+    document["downloads"]["folder"] = "/srv/music/orpheus"
+    STREAMRIP_CONFIG.write_text(tomlkit.dumps(document))
+    STREAMRIP_CONFIG.chmod(0o600)
+    print("Configured Streamrip sources: " + (", ".join(available) or "none"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

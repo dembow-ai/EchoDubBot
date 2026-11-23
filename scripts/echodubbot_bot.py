@@ -36,12 +36,16 @@ from telegram.ext import (
 from telegram.error import BadRequest
 
 import track_resolver
+import streamrip_manager
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_IDS_RAW = os.getenv("ALLOWED_CHAT_IDS", "").strip()
 ALLOWED_IDS = {x.strip() for x in ALLOWED_IDS_RAW.split(",") if x.strip()}
 USER_MANAGER_IDS_RAW = os.getenv("USER_MANAGER_TELEGRAM_IDS", "").strip()
 USER_MANAGER_IDS = {x.strip() for x in USER_MANAGER_IDS_RAW.split(",") if x.strip()}
+INCO_API_KEY = os.getenv("INCO_API_KEY", "").strip()
+INCO_BASE_URL = os.getenv("INCO_BASE_URL", "https://api.inco.ai/v1").rstrip("/")
+INCO_INTENT_MODEL = os.getenv("INCO_INTENT_MODEL", "glm-5.3-flash").strip()
 FIREWORKS_API_KEY = os.getenv("FIREWORKS_API_KEY", "").strip()
 FIREWORKS_BASE_URL = os.getenv(
     "FIREWORKS_BASE_URL", "https://api.fireworks.ai/inference/v1"
@@ -398,7 +402,9 @@ INTENT_SYSTEM_PROMPT = (
     "- help: user asks for help/commands.\n"
     "- search_query: user gives a song/artist/album query.\n"
     "- unknown: anything else.\n"
-    "For search_query include normalized_query as concise searchable text."
+    "For search_query include normalized_query as concise searchable text. "
+    "When a link is present, use recognizable artist/title information from the link "
+    "or surrounding text; never invent a track, catalog ID, or download URL."
 )
 
 INTENT_SCHEMA = {
@@ -575,9 +581,15 @@ def pick_orpheus_dl_match(
             query_artist=query_artist, query_title=query_title, candidate=row
         )
     ]
-    winner = tidal_hits[0] if tidal_hits else (deezer_hits[0] if deezer_hits else None)
+    winner = next(
+        (
+            hit
+            for hit in tidal_hits + deezer_hits
+            if streamrip_manager.ready_for_url(hit.get("url") or "")
+        ),
+        tidal_hits[0] if tidal_hits else (deezer_hits[0] if deezer_hits else None),
+    )
     return winner, tidal_rows, deezer_rows
-
 
 def verified_resolver_query(
     resolution: dict | None, artist: str, title: str
@@ -1515,11 +1527,12 @@ def is_orpheus_dl_url(url: str) -> bool:
     return bool(url and ORPHEUS_URL_RE.search(url))
 
 
-async def queue_orpheus_dl(
+async def _queue_download_job(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     title: str,
     url: str,
+    download_command: str,
 ) -> int:
     ok_quota, quota_msg = await check_download_quotas(update)
     if not ok_quota:
@@ -1528,7 +1541,7 @@ async def queue_orpheus_dl(
             await target.reply_text(quota_msg)
         return 1
 
-    args = ["music-orpheus-dl"]
+    args = [download_command]
     if title:
         args.extend([title, url])
     else:
@@ -1561,6 +1574,25 @@ async def queue_orpheus_dl(
                 record_quota_queue_start(uid)
             # Don't auto-spam full queue UI after every /dl — user can tap Queue.
     return proc.returncode
+
+
+async def queue_orpheus_dl(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
+) -> int:
+    return await _queue_download_job(
+        update, context, title, url, "music-orpheus-dl"
+    )
+
+
+async def queue_lossless_dl(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
+) -> int:
+    command = (
+        "music-streamrip-dl"
+        if streamrip_manager.ready_for_url(url)
+        else "music-orpheus-dl"
+    )
+    return await _queue_download_job(update, context, title, url, command)
 
 
 def clear_reply_keyboard():
@@ -2717,7 +2749,7 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Unsupported host for /dl. Use a Tidal, Deezer, Spotify, or Qobuz link."
             )
             return
-        await queue_orpheus_dl(update, context, title=title, url=url)
+        await queue_lossless_dl(update, context, title=title, url=url)
         return
 
     # Text query: Artist - Title / album (no URL).
@@ -2788,7 +2820,7 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     job_title = display or (f"{artist} - {track_or_album}" if artist else track_or_album)
     if service:
         job_title = f"{service}: {job_title}"
-    await queue_orpheus_dl(update, context, title=job_title, url=match_url)
+    await queue_lossless_dl(update, context, title=job_title, url=match_url)
 
 
 async def queue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3773,7 +3805,7 @@ async def on_orpheus_dl_callback(update: Update, context: ContextTypes.DEFAULT_T
         await q.edit_message_reply_markup(reply_markup=None)
     except BadRequest:
         pass
-    await queue_orpheus_dl(update, context, title=title, url=url)
+    await queue_lossless_dl(update, context, title=title, url=url)
 
 
 async def on_search_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4338,11 +4370,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url, title = extract_url_and_title(text)
-    if url:
+    if url and ORPHEUS_DL_ENABLED and is_orpheus_dl_url(url):
+        await queue_lossless_dl(update, context, title=title, url=url)
+        return
+    if url and not INCO_API_KEY and not FIREWORKS_API_KEY:
         await queue_music_fetch(update, context, title=title, url=url)
         return
 
-    # Use LLM classification only for plain free-text messages.
+    # Use AI for natural language and as a fallback for unsupported links.
     intent = classify_text_intent(text)
     if intent:
         name = intent["intent"]
@@ -4388,6 +4423,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if name == "help":
             await help_cmd(update, context)
             return
+
+    if url and (
+        not intent
+        or intent["intent"] != "search_query"
+        or not intent["normalized_query"]
+    ):
+        await queue_music_fetch(update, context, title=title, url=url)
+        return
 
     query_for_search = text
     if intent and intent["intent"] == "search_query" and intent["normalized_query"]:
@@ -4435,13 +4478,21 @@ def detect_quick_action(text: str) -> str | None:
 
 def classify_text_intent(text: str) -> dict | None:
     """
-    Classify natural-language text using Fireworks. Returns None on any failure so
-    callers can fall back to the existing deterministic flow.
+    Classify with Inco, falling back to Fireworks when Inco is not configured.
+    Returns None on any failure so deterministic handling can continue.
     """
-    if not FIREWORKS_API_KEY or not FIREWORKS_INTENT_MODEL:
+    if INCO_API_KEY and INCO_INTENT_MODEL:
+        api_key, base_url, model = INCO_API_KEY, INCO_BASE_URL, INCO_INTENT_MODEL
+    elif FIREWORKS_API_KEY and FIREWORKS_INTENT_MODEL:
+        api_key, base_url, model = (
+            FIREWORKS_API_KEY,
+            FIREWORKS_BASE_URL,
+            FIREWORKS_INTENT_MODEL,
+        )
+    else:
         return None
     payload = {
-        "model": FIREWORKS_INTENT_MODEL,
+        "model": model,
         "temperature": 0,
         "messages": [
             {"role": "system", "content": INTENT_SYSTEM_PROMPT},
@@ -4449,11 +4500,14 @@ def classify_text_intent(text: str) -> dict | None:
         ],
         "response_format": {"type": "json_schema", "json_schema": INTENT_SCHEMA},
     }
+    if api_key == INCO_API_KEY:
+        payload["reasoning_effort"] = "low"
+        payload["max_tokens"] = 300
     req = urllib.request.Request(
-        f"{FIREWORKS_BASE_URL}/chat/completions",
+        f"{base_url}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
-            "Authorization": f"Bearer {FIREWORKS_API_KEY}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
         method="POST",

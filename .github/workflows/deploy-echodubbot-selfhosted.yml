@@ -15,6 +15,7 @@ on:
     paths:
       - "scripts/echodubbot_bot.py"
       - "scripts/track_resolver.py"
+      - "scripts/streamrip_manager.py"
       - "scripts/vps-music/**"
       - "ACCESS_AND_INVITES.txt"
       - "ACCESS_AND_INVITES_ELI5.txt"
@@ -40,12 +41,16 @@ jobs:
           set -euxo pipefail
           sudo install -m 0644 scripts/echodubbot_bot.py /root/bots/echodubbot/bot.py
           sudo install -m 0644 scripts/track_resolver.py /root/bots/echodubbot/track_resolver.py
+          sudo install -m 0644 scripts/streamrip_manager.py /root/bots/echodubbot/streamrip_manager.py
           sudo install -m 0755 scripts/vps_reset_allowlist_keep_one.py /root/bots/echodubbot/vps_reset_allowlist_keep_one.py
           sudo install -m 0644 ACCESS_AND_INVITES.txt /root/bots/echodubbot/ACCESS_AND_INVITES.txt
           sudo install -m 0644 ACCESS_AND_INVITES_ELI5.txt /root/bots/echodubbot/ACCESS_AND_INVITES_ELI5.txt
           # Only helpers NOPASSWD-allowed for github-runner (see /etc/sudoers.d/echodubbot-runner).
           for pair in \
             "scripts/vps-music/music-orpheus-dl:/usr/local/bin/music-orpheus-dl" \
+            "scripts/vps-music/music-streamrip-dl:/usr/local/bin/music-streamrip-dl" \
+            "scripts/vps-music/music-streamrip-validate:/usr/local/bin/music-streamrip-validate" \
+            "scripts/vps-music/streamrip-import-orpheus-config:/root/apps/streamrip/streamrip-import-orpheus-config" \
             "scripts/vps-music/music-telegram-post-download:/usr/local/bin/music-telegram-post-download" \
             "scripts/vps-music/music-spek-spectrogram:/usr/local/bin/music-spek-spectrogram" \
             "scripts/vps-music/music-run-download:/usr/local/bin/music-run-download" \
@@ -63,7 +68,7 @@ jobs:
           sleep 2
           sudo systemctl is-active echodubbot
           if [ -x /root/bots/echodubbot/.venv/bin/python ]; then
-            sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py
+            sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py /root/bots/echodubbot/track_resolver.py /root/bots/echodubbot/streamrip_manager.py
           else
             sudo python3 -m py_compile /root/bots/echodubbot/bot.py
           fi

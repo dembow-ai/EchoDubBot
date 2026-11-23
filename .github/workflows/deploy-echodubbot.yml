@@ -18,6 +18,7 @@ on:
     paths:
       - "scripts/echodubbot_bot.py"
       - "scripts/track_resolver.py"
+      - "scripts/streamrip_manager.py"
       - "ACCESS_AND_INVITES.txt"
       - "ACCESS_AND_INVITES_ELI5.txt"
       - "scripts/vps_reset_allowlist_keep_one.py"
@@ -73,7 +74,7 @@ jobs:
           host: ${{ secrets.ECHODUB_VPS_HOST }}
           username: ${{ secrets.ECHODUB_VPS_USER }}
           key: ${{ secrets.ECHODUB_VPS_SSH_KEY }}
-          source: "scripts/echodubbot_bot.py,scripts/track_resolver.py,scripts/vps_reset_allowlist_keep_one.py,ACCESS_AND_INVITES.txt,ACCESS_AND_INVITES_ELI5.txt"
+          source: "scripts/echodubbot_bot.py,scripts/track_resolver.py,scripts/streamrip_manager.py,scripts/vps_reset_allowlist_keep_one.py,ACCESS_AND_INVITES.txt,ACCESS_AND_INVITES_ELI5.txt"
           target: "/root/"
           timeout: 120s
           command_timeout: 5m
@@ -92,6 +93,7 @@ jobs:
             set -euxo pipefail
             install -m 0644 /root/echodubbot_bot.py /root/bots/echodubbot/bot.py
             install -m 0644 /root/track_resolver.py /root/bots/echodubbot/track_resolver.py
+            install -m 0644 /root/streamrip_manager.py /root/bots/echodubbot/streamrip_manager.py
             VRS=""
             for p in /root/vps_reset_allowlist_keep_one.py /root/scripts/vps_reset_allowlist_keep_one.py; do
               if [ -f "$p" ]; then VRS="$p"; break; fi

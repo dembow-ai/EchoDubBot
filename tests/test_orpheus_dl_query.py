@@ -330,7 +330,7 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "resolve",
             return_value={"status": "ok", "artist": "Daft Punk", "title": "Get Lucky"},
         ) as resolve, mock.patch.object(
-            self.bot, "queue_orpheus_dl", new=mock.AsyncMock()
+            self.bot, "queue_lossless_dl", new=mock.AsyncMock()
         ) as queue:
             await self.bot.dl_cmd(update, context)
 
@@ -343,6 +343,40 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
             queue.await_args.kwargs["url"], "https://tidal.com/browse/track/1"
         )
         self.assertIn("Get Lucky", queue.await_args.kwargs["title"])
+
+    async def test_streamrip_is_primary_only_for_verified_sources(self):
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ), mock.patch.object(
+            self.bot, "_queue_download_job", new=mock.AsyncMock(return_value=0)
+        ) as queue_job:
+            await self.bot.queue_lossless_dl(None, None, "Track", "https://deezer.com/track/1")
+        queue_job.assert_awaited_once_with(
+            None, None, "Track", "https://deezer.com/track/1", "music-streamrip-dl"
+        )
+
+    def test_exact_match_prefers_streamrip_ready_deezer_over_tidal(self):
+        payload = {
+            "services": {
+                "tidal": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://tidal.com/browse/track/1",
+                }],
+                "deezer": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://deezer.com/track/2",
+                }],
+            }
+        }
+        with mock.patch.object(
+            self.bot.streamrip_manager,
+            "ready_for_url",
+            side_effect=lambda url: "deezer.com" in url,
+        ):
+            winner, _, _ = self.bot.pick_orpheus_dl_match(
+                payload, query_artist="Artist", query_title="Song"
+            )
+        self.assertEqual(winner["url"], "https://deezer.com/track/2")
 
 
 if __name__ == "__main__":

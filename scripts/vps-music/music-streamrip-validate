@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Validate actual catalog access, not just the presence of stored credentials.
+set -uo pipefail
+
+RIP=/root/apps/streamrip/.venv/bin/rip
+STATE_DIR=/root/.config/streamrip
+READY_FILE="$STATE_DIR/available-sources"
+mkdir -p "$STATE_DIR"
+umask 077
+: > "$READY_FILE.tmp"
+
+if [[ ! -x "$RIP" ]]; then
+  echo "streamrip=missing"
+  exit 1
+fi
+
+for source in qobuz tidal deezer; do
+  output="$STATE_DIR/${source}-validation.json"
+  rm -f "$output"
+  if "$RIP" --no-progress search "$source" track "Daft Punk Get Lucky" \
+      --num-results 1 --output-file "$output" >/dev/null 2>&1 && [[ -s "$output" ]]; then
+    echo "$source" >> "$READY_FILE.tmp"
+    echo "$source=ready"
+  else
+    echo "$source=unavailable"
+  fi
+done
+mv "$READY_FILE.tmp" "$READY_FILE"

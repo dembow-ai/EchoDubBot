@@ -2,7 +2,7 @@
 
 Telegram bot for **trusted members** to download **FLAC** on a Linux VPS.
 
-- **Primary path:** `/dl` → **Orpheus** (Tidal / Deezer today; text search + optional tap-to-queue)
+- **Primary path:** resolver → **Streamrip** on a verified Qobuz/Tidal/Deezer account; **Orpheus** fallback
 - **Previews:** audio document + optional [spek-cli](https://github.com/SwagRGB/spek-cli) spectrogram (requester chat only)
 - **Access:** invite-first allow-list (`/invite`, `/admin`)
 - **Legacy (optional):** bare-link **music-fetch** → qobuz-dl / tidalwave, AIFF conversion (DevTools)
@@ -101,12 +101,13 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 
 ## Architecture
 
-### Primary (Orpheus `/dl`)
+### Primary (resolved `/dl`)
 
 ```
 Telegram → echodubbot_bot.py
-         → /dl URL or text search (orpheus-search-json)
-         → music-orpheus-dl → Orpheus CLI → /srv/music/orpheus/*.flac
+         → text resolver + Tidal/Deezer catalog candidates
+         → select a source verified by music-streamrip-validate
+         → music-streamrip-dl → Streamrip (or Orpheus fallback)
          → music-telegram-post-download (+ optional spek PNG)
          → music-event-log → /root/music-automation/events.jsonl  (/queue)
 ```
@@ -190,7 +191,9 @@ Path: **`/root/bots/echodubbot/.env`** (never committed).
 | `ECHO_DUB_ORPHEUS_DL` | Optional | `0` disables `/dl` (default on if unset/1) |
 | `ECHO_DUB_SPEK` | Optional | `0` disables spectrograms (default on; also `/settings` → Spek…) |
 | `ECHO_DUB_SPEK_PALETTE` / `_LOG` / `_ROLLOFF` / `_WIDTH` / `_HEIGHT` | Optional | Defaults until `spek_prefs.json` is set from Spek… |
-| `FIREWORKS_API_KEY` | Optional | Free-text intent classifier (off if unset) |
+| `INCO_API_KEY` | Optional | AI routing for natural language and unsupported links |
+| `INCO_INTENT_MODEL` | Optional | Defaults to `glm-5.3-flash` with low reasoning effort |
+| `FIREWORKS_API_KEY` | Optional | Fallback AI provider when Inco is unset |
 
 State files under `/root/bots/echodubbot/*.state` override some toggles from Telegram `/settings`.
 
