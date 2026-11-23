@@ -48,6 +48,10 @@ jobs:
           sudo install -m 0644 ACCESS_AND_INVITES_ELI5.txt /root/bots/echodubbot/ACCESS_AND_INVITES_ELI5.txt
           sudo install -d -m 0700 /root/bots/echodubbot/dl_media
           sudo install -d -m 0700 /root/bots/echodubbot/playlist_sessions
+          sudo install -d -m 0700 /root/bots/echodubbot/croc_offers
+          if ! command -v croc >/dev/null 2>&1; then
+            sudo bash scripts/vps-music/install-croc-cli.sh || echo "croc install skipped; large files will keep a server copy"
+          fi
           # Only helpers NOPASSWD-allowed for github-runner (see /etc/sudoers.d/echodubbot-runner).
           for pair in \
             "scripts/vps-music/music-orpheus-dl:/usr/local/bin/music-orpheus-dl" \

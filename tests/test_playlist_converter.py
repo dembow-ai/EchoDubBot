@@ -100,6 +100,14 @@ class CandidateSelectionTests(unittest.TestCase):
         self.assertEqual(len(result["candidates"]), 4)
         self.assertTrue(all(item["title"].startswith("Song") for item in result["candidates"]))
 
+    def test_deezer_search_skipped_without_premium(self):
+        playlist = pc.Playlist(source="spotify", kind="playlist", title="Mix", url="u")
+        playlist.tracks = [track()]
+        with mock.patch.object(pc, "DEEZER_LOSSLESS_READY", False),              mock.patch.object(pc, "_cache_get", return_value=None),              mock.patch.object(pc, "_cache_put"),              mock.patch.object(pc.track_resolver, "qobuz_search", return_value=[]),              mock.patch.object(pc, "_tidal_search", return_value=[]),              mock.patch.object(pc.track_resolver, "deezer_search") as deezer:
+            pc.match_tracks(playlist)
+        deezer.assert_not_called()
+        self.assertEqual(playlist.tracks[0].match_status, "missing")
+
     def test_user_choice_promotes_uncertain_track(self):
         playlist = pc.Playlist(source="spotify", kind="playlist", title="Mix", url="u")
         track_obj = track(position=2, match_status="uncertain")

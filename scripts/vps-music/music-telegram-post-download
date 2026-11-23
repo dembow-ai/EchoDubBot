@@ -411,6 +411,58 @@ p.chmod(0o600)
 PY
 }
 
+offer_croc() {
+  local id="$1" file="$2" base="$3" size="$4"
+  local dir="/root/bots/echodubbot/croc_offers"
+  local token mb payload
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  find "$dir" -type f -name '*.json' -mmin +2880 -delete 2>/dev/null || true
+  token="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(6))')"
+  mb="$(awk -v b="$size" 'BEGIN { printf "%.1f", b/1048576 }')"
+  OFFER_PATH="$dir/${token}.json" OFFER_TOKEN="$token" OFFER_FILE="$file" \
+  OFFER_BASE="$base" OFFER_SIZE="$size" OFFER_CHAT="$id" \
+  OFFER_USER="${ECHO_DUB_REQUESTER_USER_ID:-}" \
+  /usr/bin/python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path(os.environ["OFFER_PATH"])
+p.write_text(json.dumps({
+    "token": os.environ["OFFER_TOKEN"],
+    "file": os.environ["OFFER_FILE"],
+    "base": os.environ["OFFER_BASE"],
+    "size": int(os.environ["OFFER_SIZE"]),
+    "chat_id": os.environ["OFFER_CHAT"],
+    "requester_id": os.environ.get("OFFER_USER", ""),
+}))
+p.chmod(0o600)
+payload = {
+    "chat_id": os.environ["OFFER_CHAT"],
+    "text": (
+        f"⚠️ {os.environ['OFFER_BASE']} is {float(os.environ['OFFER_SIZE'])/1048576:.1f} MB.\n"
+        "Telegram's bot upload limit is 49 MB.\n\n"
+        "I can upload an encrypted copy to croc and send you a download link.\n"
+        "The link expires in 24 hours."
+    ),
+    "reply_markup": {
+        "inline_keyboard": [[
+            {"text": "🔐 Send via croc", "callback_data": f"croc:s:{os.environ['OFFER_TOKEN']}"},
+            {"text": "Not now", "callback_data": f"croc:n:{os.environ['OFFER_TOKEN']}"},
+        ]]
+    },
+}
+Path(os.environ["OFFER_PATH"] + ".tg.json").write_text(json.dumps(payload))
+PY
+  if curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -H "Content-Type: application/json" \
+      --data-binary "@${dir}/${token}.json.tg.json" >/dev/null; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: croc offer=$token size=$size file=$base"
+  else
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: croc offer send failed token=$token"
+  fi
+  rm -f "$dir/${token}.json.tg.json" 2>/dev/null || true
+}
+
 send_for_chat() {
   local id="$1" file="$2" base="$3" size="$4" meta_text="${5:-}"
   id="$(echo "$id" | xargs)"
@@ -418,6 +470,9 @@ send_for_chat() {
 
   if [[ "$size" -gt "$MAX_DOC" || "$size" -le 0 ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: file too large or empty chat=$id file=$base"
+    if [[ "$size" -gt "$MAX_DOC" ]]; then
+      offer_croc "$id" "$file" "$base" "$size"
+    fi
     return 1
   fi
 

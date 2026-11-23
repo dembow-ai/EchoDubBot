@@ -98,6 +98,16 @@ PLAYLIST_STATE_DIR = os.getenv(
 ).strip()
 PLAYLIST_CALLBACK_RE = re.compile(r"^pl:(dl|mk):([0-9a-f]{12})$")
 PLAYLIST_CHOICE_RE = re.compile(r"^plc:([0-9a-f]{12}):(\d+):(\d+)$")
+DEEZER_LOSSLESS_READY = os.getenv(
+    "ECHO_DUB_DEEZER_LOSSLESS", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
+DEEZER_URL_RE = re.compile(r"deezer\.com/(?:[a-z]{2}/)?track/\d+", re.I)
+CROC_OFFER_DIR = os.getenv(
+    "ECHO_DUB_CROC_OFFER_DIR", "/root/bots/echodubbot/croc_offers"
+).strip()
+CROC_CALLBACK_RE = re.compile(r"^croc:(s|n):([0-9a-f]{12})$")
+CROC_BIN = os.getenv("ECHO_DUB_CROC_BIN", "/usr/local/bin/croc").strip()
+CROC_LOG_DIR = os.getenv("ECHO_DUB_CROC_LOG_DIR", "/srv/music/logs").strip()
 MAX_CONCURRENT_DOWNLOADS_PER_USER = int(
     os.getenv("ECHO_DUB_MAX_CONCURRENT_PER_USER", "0") or "0"
 )
@@ -583,7 +593,9 @@ def pick_orpheus_dl_match(
     """
     services = payload.get("services") or {}
     tidal_rows = list(services.get("tidal") or [])
-    deezer_rows = list(services.get("deezer") or [])
+    deezer_rows = (
+        list(services.get("deezer") or []) if deezer_lossless_ready() else []
+    )
     tidal_hits = [
         row
         for row in tidal_rows
@@ -643,6 +655,8 @@ def flatten_orpheus_candidates(
     max_per_service: int = ORPHEUS_CANDIDATE_PER_SERVICE,
 ) -> list[dict]:
     """Build a flat candidate list for buttons (Tidal then Deezer), URLs required."""
+    if not deezer_lossless_ready():
+        deezer_rows = []
     out: list[dict] = []
     for service, rows in (("tidal", tidal_rows), ("deezer", deezer_rows)):
         taken = 0
@@ -1548,6 +1562,15 @@ def is_spotify_url(url: str) -> bool:
     return bool(url and SPOTIFY_URL_RE.search(url))
 
 
+def is_deezer_url(url: str) -> bool:
+    return bool(url and DEEZER_URL_RE.search(url))
+
+
+def deezer_lossless_ready() -> bool:
+    """Deezer is only a download target with a Premium/HiFi session."""
+    return DEEZER_LOSSLESS_READY
+
+
 async def _queue_download_job(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1635,6 +1658,22 @@ async def queue_orpheus_dl(
     *,
     status_message=None,
 ) -> int:
+    if is_deezer_url(url) and not deezer_lossless_ready():
+        message = "🔒 Deezer lossless is not configured. Use Qobuz or Tidal."
+        if status_message is not None:
+            try:
+                await status_message.edit_text(message)
+                return 1
+            except Exception:
+                pass
+        target = (
+            update.callback_query.message
+            if update and update.callback_query
+            else (update.message if update else None)
+        )
+        if target:
+            await target.reply_text(message)
+        return 1
     return await _queue_download_job(
         update,
         context,
@@ -1653,6 +1692,25 @@ async def queue_lossless_dl(
     *,
     status_message=None,
 ) -> int:
+    if is_deezer_url(url) and not deezer_lossless_ready():
+        message = (
+            "🔒 Deezer lossless is not configured.\n"
+            "Use Qobuz or Tidal, or add a Deezer Premium/HiFi session first."
+        )
+        if status_message is not None:
+            try:
+                await status_message.edit_text(message)
+                return 1
+            except Exception:
+                pass
+        target = (
+            update.callback_query.message
+            if update and update.callback_query
+            else (update.message if update else None)
+        )
+        if target:
+            await target.reply_text(message)
+        return 1
     command = (
         "music-streamrip-dl"
         if streamrip_manager.ready_for_url(url)
@@ -4073,6 +4131,159 @@ async def on_playlist_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+def load_croc_offer(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(CROC_OFFER_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def save_croc_offer(payload: dict) -> None:
+    token = str(payload.get("token") or "")
+    if not re.fullmatch(r"[0-9a-f]{12}", token):
+        return
+    os.makedirs(CROC_OFFER_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(CROC_OFFER_DIR, f"{token}.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.chmod(path, 0o600)
+
+
+def _croc_file_allowed(path: str) -> bool:
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    roots = ("/srv/music/", "/root/bots/echodubbot/")
+    return os.path.isfile(real) and any(real.startswith(root) for root in roots)
+
+
+def _croc_store_links(log_text: str) -> tuple[str, str]:
+    browser = ""
+    token = ""
+    match = re.search(r"https://getcroc\.com/s/[^\s]+", log_text)
+    if match:
+        browser = match.group(0).strip()
+    match = re.search(r"croc-store-v1\.[^\s]+", log_text)
+    if match:
+        token = match.group(0).strip()
+    return browser, token
+
+
+async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = CROC_CALLBACK_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    action, token = match.groups()
+    offer = load_croc_offer(token)
+    if not offer:
+        await q.answer("This transfer offer has expired.", show_alert=True)
+        return
+    chat_id = str(offer.get("chat_id") or "")
+    requester = str(offer.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if chat_id and update.effective_chat and str(update.effective_chat.id) != chat_id:
+        await q.answer("This offer belongs to another chat.", show_alert=True)
+        return
+    if requester and user_id and requester != user_id:
+        await q.answer("This offer belongs to someone else.", show_alert=True)
+        return
+
+    if action == "n":
+        await q.answer("Skipped.")
+        try:
+            await q.edit_message_text(
+                f"Okay — {offer.get('base')} is still on the server, but was not sent."
+            )
+        except Exception:
+            pass
+        return
+
+    if offer.get("status") in {"uploading", "complete"}:
+        await q.answer("This transfer was already started.", show_alert=True)
+        return
+    file_path = str(offer.get("file") or "")
+    if not _croc_file_allowed(file_path):
+        await q.answer("The file is no longer available.", show_alert=True)
+        return
+    if not os.access(CROC_BIN, os.X_OK):
+        await q.answer("croc is not installed on the server.", show_alert=True)
+        return
+
+    offer["status"] = "uploading"
+    save_croc_offer(offer)
+    await q.answer("Encrypting and uploading…")
+    status = q.message
+    try:
+        await status.edit_text("🔐 Encrypting and uploading to croc…")
+    except Exception:
+        pass
+
+    log_dir = CROC_LOG_DIR
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, f"croc-store-{token}.log")
+    args = [
+        CROC_BIN,
+        "--yes",
+        "--ignore-stdin",
+        "store",
+        "--downloads",
+        "3",
+        "--expiration",
+        "1d",
+        file_path,
+    ]
+    with open(log_path, "wb") as log_handle:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    try:
+        returncode = await asyncio.wait_for(proc.wait(), timeout=900)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        returncode = 1
+
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            log_text = handle.read()
+    except OSError:
+        log_text = ""
+    browser, stored_token = _croc_store_links(log_text)
+    if returncode != 0 or not browser or not stored_token:
+        offer["status"] = "failed"
+        save_croc_offer(offer)
+        await status.edit_text("❌ croc upload failed. The file is still on the server.")
+        return
+
+    offer["status"] = "complete"
+    offer["stored_link"] = browser
+    offer["stored_token"] = stored_token
+    save_croc_offer(offer)
+    await status.edit_text(
+        "🔐 Encrypted croc link ready\n"
+        f"{offer.get('base')} · {int(offer.get('size') or 0) / 1048576:.1f} MB\n\n"
+        f"{browser}\n\n"
+        "CLI token:\n"
+        f"`{stored_token}`\n\n"
+        "Expires in 24 hours · 3 verified downloads."
+    )
+
+
 async def on_download_media_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not q:
@@ -5352,6 +5563,9 @@ async def main():
     )
     app.add_handler(
         CallbackQueryHandler(on_download_media_callback, pattern=r"^dlm:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_croc_callback, pattern=r"^croc:")
     )
     app.add_handler(
         CallbackQueryHandler(on_playlist_choice_callback, pattern=r"^plc:")

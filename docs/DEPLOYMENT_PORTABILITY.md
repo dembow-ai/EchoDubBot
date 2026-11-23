@@ -75,6 +75,7 @@ EXA_API_KEY
 INCO_API_KEY / INCO_BASE_URL / INCO_INTENT_MODEL
 FIREWORKS_API_KEY / FIREWORKS_BASE_URL
 ECHO_DUB_* feature flags
+ECHO_DUB_DEEZER_LOSSLESS=0
 QOBUZ credentials (Streamrip config)
 TIDAL sessions (Orpheus loginstorage)
 ```

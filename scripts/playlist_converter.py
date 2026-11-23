@@ -36,6 +36,9 @@ CACHE_PATH = os.getenv(
     "ECHO_DUB_PLAYLIST_CACHE", "/root/bots/echodubbot/playlist_cache.sqlite3"
 )
 CACHE_TTL_SEC = 30 * 24 * 3600
+DEEZER_LOSSLESS_READY = os.getenv(
+    "ECHO_DUB_DEEZER_LOSSLESS", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
 MAX_WORKERS = max(1, min(4, int(os.getenv("ECHO_DUB_PLAYLIST_WORKERS", "3") or "3")))
 
 SPOTIFY_PLAYLIST = re.compile(
@@ -805,11 +808,14 @@ def match_tracks(playlist: Playlist, on_progress=None) -> Playlist:
             )
         except Exception:
             qobuz_hits = []
-        try:
-            deezer_hits = _search_with_fallback(
-                track_resolver.deezer_search, track.artist, track.title
-            )
-        except Exception:
+        if DEEZER_LOSSLESS_READY:
+            try:
+                deezer_hits = _search_with_fallback(
+                    track_resolver.deezer_search, track.artist, track.title
+                )
+            except Exception:
+                deezer_hits = []
+        else:
             deezer_hits = []
         results = [
             _pick_service(track, qobuz_hits, "qobuz"),

@@ -432,6 +432,26 @@ class TelegramUxHelperTests(unittest.TestCase):
         self.assertIn("[orpheus]", text)
 
 
+class CrocOfferTests(unittest.TestCase):
+    def test_parses_stored_browser_link_and_cli_token(self):
+        bot = load_bot_module()
+        text = (
+            "Browser link:\n"
+            "    https://getcroc.com/s/AbCdEf123#v1.xyzTOKEN\n\n"
+            "CLI recipient:\n"
+            "    croc-store-v1.aHR0cHM6Ly9nZXRjcm9jLmNvbQ.AbCdEf123.xyzTOKEN\n"
+        )
+        browser, token = bot._croc_store_links(text)
+        self.assertEqual(browser, "https://getcroc.com/s/AbCdEf123#v1.xyzTOKEN")
+        self.assertTrue(token.startswith("croc-store-v1."))
+
+    def test_oversize_offer_uses_send_and_dismiss_buttons(self):
+        # The shell helper builds this callback shape; ensure the bot regex accepts it.
+        bot = load_bot_module()
+        self.assertIsNotNone(bot.CROC_CALLBACK_RE.match("croc:s:abcdef123456"))
+        self.assertIsNotNone(bot.CROC_CALLBACK_RE.match("croc:n:abcdef123456"))
+
+
 class PlaylistReviewTests(unittest.TestCase):
     def test_uncertain_track_gets_four_song_title_buttons(self):
         import playlist_converter as pc

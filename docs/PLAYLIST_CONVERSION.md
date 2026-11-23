@@ -121,7 +121,7 @@ python3 scripts/playlist_converter.py "https://open.spotify.com/playlist/..."
 
 - Spotify >100 tracks requires a Web API token.
 - Qobuz playlist creation is the only playlist write path implemented. Tidal and Deezer playlist writes need separate API clients and are not used.
-- Deezer is a valid target, but the stored login must be Premium/HiFi. A free Deezer session returns `MP3_128`.
+- Deezer is a valid target only when `ECHO_DUB_DEEZER_LOSSLESS=1`. A free Deezer session returns `MP3_128` and must not be used for download.
 - A single playlist download is sequential by design; this avoids flooding the host and Telegram.
 - Spotify's 30-second previews are never used as downloads.
-- Telegram bot uploads are limited to about 50 MB. Long 24-bit FLAC files can exceed that cap and will be reported as delivery failures even when the download succeeded.
+- Telegram bot uploads are limited to about 50 MB. Long 24-bit FLAC files can exceed that cap; EchoDub now offers an encrypted croc link instead. See `docs/LARGE_FILE_DELIVERY.md`.

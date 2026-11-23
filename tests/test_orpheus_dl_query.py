@@ -87,6 +87,9 @@ def load_bot_module():
 
 
 class OrpheusDlQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.bot.DEEZER_LOSSLESS_READY = False
+
     @classmethod
     def setUpClass(cls):
         cls.bot = load_bot_module()
@@ -181,6 +184,7 @@ class OrpheusDlQueryTests(unittest.TestCase):
         self.assertEqual(winner["service"], "tidal")
 
     def test_flatten_caps_and_skips_empty_urls(self):
+        self.bot.DEEZER_LOSSLESS_READY = True
         tidal = [
             {"service": "tidal", "artist": "A", "title": "T1", "url": "https://tidal.com/browse/track/1"},
             {"service": "tidal", "artist": "A", "title": "T2", "url": ""},
@@ -201,6 +205,31 @@ class OrpheusDlQueryTests(unittest.TestCase):
         self.assertEqual(flat[0]["title"], "T1")
         self.assertEqual(flat[1]["title"], "T3")
         self.assertEqual(flat[2]["service"], "deezer")
+
+    def test_deezer_is_skipped_until_premium_is_ready(self):
+        self.bot.DEEZER_LOSSLESS_READY = False
+        payload = {
+            "services": {
+                "tidal": [],
+                "deezer": [
+                    {
+                        "service": "deezer",
+                        "title": "Get Lucky",
+                        "artist": "Daft Punk",
+                        "artists": ["Daft Punk"],
+                        "url": "https://www.deezer.com/track/2",
+                    }
+                ],
+            }
+        }
+        winner, tidal_rows, deezer_rows = self.bot.pick_orpheus_dl_match(
+            payload, query_artist="Daft Punk", query_title="Get Lucky"
+        )
+        self.assertIsNone(winner)
+        self.assertEqual(tidal_rows, [])
+        self.assertEqual(deezer_rows, [])
+        flat = self.bot.flatten_orpheus_candidates([], payload["services"]["deezer"])
+        self.assertEqual(flat, [])
 
     def test_candidate_keyboard_uses_opaque_short_callbacks(self):
         rows = [
@@ -293,6 +322,7 @@ class OrpheusDlQueryTests(unittest.TestCase):
 class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = load_bot_module()
+        self.bot.DEEZER_LOSSLESS_READY = False
 
     async def test_dl_uses_verified_track_before_queueing_orpheus(self):
         payload = {
@@ -345,6 +375,7 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Get Lucky", queue.await_args.kwargs["title"])
 
     async def test_streamrip_is_primary_only_for_verified_sources(self):
+        self.bot.DEEZER_LOSSLESS_READY = True
         with mock.patch.object(
             self.bot.streamrip_manager, "ready_for_url", return_value=True
         ), mock.patch.object(
@@ -361,6 +392,7 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_exact_match_prefers_streamrip_ready_deezer_over_tidal(self):
+        self.bot.DEEZER_LOSSLESS_READY = True
         payload = {
             "services": {
                 "tidal": [{
