@@ -186,6 +186,10 @@ The worker endpoint is `POST /store` with `X-Croc-Secret`, `X-Croc-Token`, and t
 
 If the bot restarts during an upload, pending offers are marked failed at startup so the user can tap again.
 
+## Audio metadata
+
+Before a file is sent to Telegram or offered through croc, `music-tag-fix` fills missing title, artist, album, track, and date tags from an `Artist - Title` filename. MP3 files get ID3v2.3 plus ID3v1; FLAC and other formats use their native tags. Existing tags are kept and unchanged files are not rewritten.
+
 ## Re-downloading an existing track
 
 When the downloader reports success but creates no new file, the bot searches the library for the existing track. Leading track numbers are ignored (`04. Joutro Mundo - Morena.flac` matches `Joutro Mundo - Morena`).
