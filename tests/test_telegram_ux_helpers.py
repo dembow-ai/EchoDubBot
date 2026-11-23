@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import sys
 import types
@@ -581,3 +582,19 @@ class DeliveryOrderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackgroundTaskTests(unittest.IsolatedAsyncioTestCase):
+    async def test_spawn_background_keeps_task_reference(self):
+        bot = load_bot_module()
+        release = asyncio.Event()
+
+        async def work():
+            await release.wait()
+
+        task = bot.spawn_background(work())
+        self.assertIn(task, bot.BACKGROUND_TASKS)
+        release.set()
+        await task
+        await asyncio.sleep(0)
+        self.assertNotIn(task, bot.BACKGROUND_TASKS)
