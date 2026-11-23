@@ -169,6 +169,7 @@ BOT_COMMANDS_MANAGER: list[tuple[str, str]] = [
     ("inviteallow", "Unblock invite redeem"),
     ("disapprove", "Remove access"),
     ("selftest", "Run health check"),
+    ("restart", "Restart bot"),
 ]
 
 # Rare operator tools - menu only when DevTools is ON in /settings.
@@ -181,7 +182,6 @@ BOT_COMMANDS_OPERATOR: list[tuple[str, str]] = [
     ("purge", "Purge queue history"),
     ("delete", "Delete under /srv/music"),
     ("stop", "Stop workers + restart"),
-    ("restart", "Restart bot"),
     ("refreshui", "Refresh menu & keyboard"),
     ("search", "Qobuz search (legacy)"),
     ("convert", "AIFF on/off (text)"),
@@ -192,7 +192,7 @@ BOT_COMMANDS_OPERATOR: list[tuple[str, str]] = [
 BOT_COMMANDS: list[tuple[str, str]] = (
     BOT_COMMANDS_USER + BOT_COMMANDS_MANAGER + BOT_COMMANDS_OPERATOR
 )
-KNOWN_COMMANDS = [name for name, _ in BOT_COMMANDS] + ["revoke", "deauthorize"]
+KNOWN_COMMANDS = [name for name, _ in BOT_COMMANDS] + ["revoke", "deauthorize", "user"]
 
 HELP_TEXT_VERBOSE = (
     "EchoDubBot ready. Primary path: /dl <url> or /dl \"Artist - Title\" for Orpheus FLAC "
@@ -216,7 +216,7 @@ HELP_TEXT_VERBOSE = (
     "/selftest - run bot health checks (managers)\n"
     "/restart - restart the bot (managers)\n"
     "/stop - stop workers and restart bot (managers)\n"
-    "/id - your chat/user id\n"
+    "/id or /user - your chat/user id\n"
     "/admin - invite & access control panel (managers)\n"
     "/invite - create a deep link; anyone who opens t.me/…?start=… in private chat is "
     "added to the bot-managed allow-list (optional: max uses, expiry like 7d or 48h; "
@@ -5913,6 +5913,7 @@ async def main():
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("settings", settings_cmd))
     app.add_handler(CommandHandler("id", show_id))
+    app.add_handler(CommandHandler("user", show_id))
     app.add_handler(CommandHandler("restart", restart_cmd))
     app.add_handler(CommandHandler("convert", convert_cmd))
     app.add_handler(CommandHandler("preview", preview_cmd))
