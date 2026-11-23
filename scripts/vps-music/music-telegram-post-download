@@ -581,6 +581,18 @@ PY
   return 3
 }
 
+stage_form_file() {
+  local src="$1" tmp
+  case "$src" in
+    *,*)
+      tmp="$(mktemp /tmp/tg-upload.XXXXXX)" || return 1
+      cp -- "$src" "$tmp" || { rm -f "$tmp"; return 1; }
+      printf '%s' "$tmp"
+      ;;
+    *) printf '%s' "$src" ;;
+  esac
+}
+
 send_for_chat() {
   local id="$1" file="$2" base="$3" size="$4" meta_text="${5:-}"
   id="$(echo "$id" | xargs)"
@@ -605,6 +617,12 @@ send_for_chat() {
   manifest="$DL_MEDIA_DIR/${token}.json"
   write_media_manifest "$manifest" "$token" "$file" "$base" "$meta_text" "$summary"
 
+  local upload_file stage_file="" form_base
+  upload_file="$(stage_form_file "$file")" || return 1
+  [[ "$upload_file" == "$file" ]] || stage_file="$upload_file"
+  # curl treats commas in form filenames as extra file entries.
+  form_base="${base//,/ }"
+
   local kb
   kb="$(printf '{"inline_keyboard":[[{"text":"View Metadata","callback_data":"dlm:%s:m"},{"text":"View Spectrogram","callback_data":"dlm:%s:s"}]]}' "$token" "$token")"
 
@@ -622,12 +640,12 @@ send_for_chat() {
   )
   if [[ "$endpoint" == "sendAudio" ]]; then
     args+=(
-      -F "audio=@${file};filename=${base}"
+      -F "audio=@${upload_file};filename=${form_base}"
       -F "title=${title:-$base}"
       -F "performer=${artist:-Unknown artist}"
     )
   else
-    args+=(-F "document=@${file};filename=${base}")
+    args+=(-F "document=@${upload_file};filename=${form_base}")
   fi
   [[ -n "$thumb" && -f "$thumb" && -s "$thumb" ]] && args+=(-F "thumbnail=@${thumb}")
   args+=(
@@ -641,7 +659,7 @@ send_for_chat() {
       # Some Telegram clients reject FLAC on sendAudio; deliver as a document instead.
       local -a doc_args=(
         -F "chat_id=${id}"
-        -F "document=@${file};filename=${base}"
+        -F "document=@${upload_file};filename=${form_base}"
       )
       [[ -n "$thumb" && -f "$thumb" && -s "$thumb" ]] && doc_args+=(-F "thumbnail=@${thumb}")
       doc_args+=(
@@ -660,6 +678,7 @@ send_for_chat() {
     fi
   fi
   [[ -n "$thumb" ]] && rm -f "$thumb" 2>/dev/null || true
+  [[ -n "$stage_file" ]] && rm -f "$stage_file" 2>/dev/null || true
   if [[ "$rc" -ne 0 ]]; then
     rm -f "$manifest" 2>/dev/null || true
   fi
