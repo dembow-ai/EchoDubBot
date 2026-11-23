@@ -259,15 +259,66 @@ def cluster(results: list[dict], want_artist: str, want_title: str) -> list[Cand
     return sorted(buckets, key=lambda c: c.score, reverse=True)
 
 
-# ---------------------------------------------------------------- entry
-SPOTIFY = re.compile(r"open\.spotify\.com/(?:intl-[a-z-]+/)?track/([A-Za-z0-9]+)")
+# ---------------------------------------------------------------- streaming links
+SPOTIFY = re.compile(
+    r"open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)",
+    re.I,
+)
 DEEZER_URL = re.compile(r"deezer\.com/(?:[a-z]{2}/)?track/(\d+)")
+
+
+def spotify_metadata(url: str) -> dict | None:
+    """Read keyless public metadata from Spotify's embed page.
+
+    The oEmbed endpoint omits the artist; the embed page carries the same
+    entity JSON the player uses, including artist names and duration.
+    """
+    match = SPOTIFY.search(url or "")
+    if not match:
+        return None
+    kind, spotify_id = match.group(1).lower(), match.group(2)
+    embed = f"https://open.spotify.com/embed/{kind}/{spotify_id}"
+    try:
+        req = urllib.request.Request(embed, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+            html = response.read().decode("utf-8", "replace")
+    except Exception as exc:
+        print(f"  ! spotify metadata: {type(exc).__name__}", file=sys.stderr)
+        return None
+    marker = re.search(
+        r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S
+    )
+    if not marker:
+        return None
+    try:
+        state = json.loads(marker.group(1))["props"]["pageProps"]["state"]["data"]
+        entity = state["entity"]
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return None
+    artists = [
+        item.get("name", "")
+        for item in (entity.get("artists") or [])
+        if isinstance(item, dict) and item.get("name")
+    ]
+    name = (entity.get("name") or entity.get("title") or "").strip()
+    if not name:
+        return None
+    return {
+        "source": "spotify",
+        "kind": entity.get("type") or kind,
+        "id": entity.get("id") or spotify_id,
+        "artist": ", ".join(artists),
+        "title": name,
+        "album": ((entity.get("albumOfTrack") or {}).get("name") or ""),
+        "duration": int((entity.get("duration") or {}).get("totalMilliseconds", 0) / 1000),
+        "release_date": ((entity.get("releaseDate") or {}).get("isoString") or "")[:10],
+    }
 
 
 def parse_query(raw: str) -> tuple[str, str]:
     raw = raw.strip()
     if m := SPOTIFY.search(raw):
-        return "", f"spotify:{m.group(1)}"
+        return "", f"spotify:{raw}"
     if m := DEEZER_URL.search(raw):
         return "", f"deezer:{m.group(1)}"
     if " - " in raw:
@@ -279,6 +330,7 @@ def parse_query(raw: str) -> tuple[str, str]:
 def resolve(raw: str, threshold: float = 0.72) -> dict:
     artist, title = parse_query(raw)
     results: list[dict] = []
+    spotify: dict | None = None
 
     if title.startswith("deezer:"):
         tid = title.split(":", 1)[1]
@@ -298,11 +350,22 @@ def resolve(raw: str, threshold: float = 0.72) -> dict:
             )
             artist, title = data["artist"]["name"], data["title"]
     elif title.startswith("spotify:"):
-        return {
-            "query": raw,
-            "status": "unsupported",
-            "detail": "Spotify links need client credentials; pass 'artist - title' instead.",
-        }
+        spotify_url = title.split(":", 1)[1]
+        spotify = spotify_metadata(spotify_url)
+        if not spotify:
+            return {
+                "query": raw,
+                "status": "not_found",
+                "detail": "Could not read public metadata from that Spotify link.",
+            }
+        if spotify["kind"] != "track":
+            return {
+                "query": raw,
+                "status": "unsupported",
+                "detail": f"Spotify {spotify['kind']} links are not supported yet; send a track link.",
+                "spotify": spotify,
+            }
+        artist, title = spotify["artist"], spotify["title"]
 
     for fn in (deezer_search, itunes_search, musicbrainz_search, qobuz_search):
         try:
@@ -313,10 +376,10 @@ def resolve(raw: str, threshold: float = 0.72) -> dict:
     cands = cluster(results, artist, title)
     best = cands[0] if cands else None
     if not best:
-        return {"query": raw, "status": "not_found", "candidates": []}
+        return {"query": raw, "status": "not_found", "candidates": [], "spotify": spotify}
 
     status = "ok" if best.score >= threshold and len(set(best.sources)) >= 2 else "low_confidence"
-    return {
+    out = {
         "query": raw,
         "status": status,
         "artist": best.artist,
@@ -331,6 +394,11 @@ def resolve(raw: str, threshold: float = 0.72) -> dict:
         "hires": best.hires,
         "candidates": [asdict(c) for c in cands[:3]],
     }
+    if spotify:
+        out["spotify"] = spotify
+    if qobuz_id := best.ids.get("qobuz"):
+        out["qobuz_url"] = f"https://play.qobuz.com/track/{qobuz_id}"
+    return out
 
 
 if __name__ == "__main__":

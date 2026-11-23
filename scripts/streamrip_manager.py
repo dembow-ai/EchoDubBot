@@ -31,3 +31,19 @@ def ready_sources() -> set[str]:
 def ready_for_url(url: str) -> bool:
     source = source_for_url(url)
     return bool(source and source in ready_sources())
+
+
+def download_url_for_result(result: dict) -> tuple[str, str]:
+    """Return (ready source, canonical URL) for a verified resolver result."""
+    ids = result.get("store_ids") or {}
+    ready = ready_sources()
+    templates = {
+        "qobuz": "https://play.qobuz.com/track/{}",
+        "tidal": "https://tidal.com/browse/track/{}",
+        "deezer": "https://www.deezer.com/track/{}",
+    }
+    for source in ("qobuz", "tidal", "deezer"):
+        store_id = str(ids.get(source) or "").strip()
+        if source in ready and store_id:
+            return source, templates[source].format(store_id)
+    return "", ""

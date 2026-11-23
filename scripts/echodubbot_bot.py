@@ -103,6 +103,10 @@ ORPHEUS_URL_RE = re.compile(
     r"(?:tidal\.com|deezer\.com|spotify\.com|open\.spotify\.com|qobuz\.com)",
     re.IGNORECASE,
 )
+SPOTIFY_URL_RE = re.compile(
+    r"open\.spotify\.com/(?:intl-[a-z-]+/)?(?:track|album|playlist)/",
+    re.IGNORECASE,
+)
 SEARCH_SESSION_TTL_SEC = 20 * 60
 # Orpheus /dl text-search candidate picker (opaque tokens; Telegram callback_data ≤64 bytes).
 ORPHEUS_PICK_TTL_SEC = 20 * 60
@@ -1527,6 +1531,10 @@ def is_orpheus_dl_url(url: str) -> bool:
     return bool(url and ORPHEUS_URL_RE.search(url))
 
 
+def is_spotify_url(url: str) -> bool:
+    return bool(url and SPOTIFY_URL_RE.search(url))
+
+
 async def _queue_download_job(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1593,6 +1601,44 @@ async def queue_lossless_dl(
         else "music-orpheus-dl"
     )
     return await _queue_download_job(update, context, title, url, command)
+
+
+async def queue_spotify_dl(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
+) -> int:
+    """Resolve a Spotify link keylessly, then download its verified catalog match."""
+    if not update.message:
+        return 1
+    note = await update.message.reply_text("🔎 Resolving Spotify…")
+    result = await asyncio.to_thread(track_resolver.resolve, url)
+    source, download_url = streamrip_manager.download_url_for_result(result)
+    spotify = result.get("spotify") or {}
+    label = " — ".join(
+        part
+        for part in (
+            str(result.get("artist") or spotify.get("artist") or "").strip(),
+            str(result.get("title") or spotify.get("title") or "").strip(),
+        )
+        if part
+    )
+    if not download_url:
+        known = label or title or "that Spotify link"
+        detail = str(result.get("detail") or "").strip()
+        if detail:
+            reason = detail
+        elif result.get("status") == "not_found":
+            reason = "No catalog match was found."
+        else:
+            reason = "No enabled lossless catalog has this track."
+        await note.edit_text(
+            f"Spotify could not be downloaded.\n{known}\n{reason}"
+        )
+        return 1
+
+    await note.edit_text(f"Spotify → {source.capitalize()} · {label}")
+    return await queue_lossless_dl(
+        update, context, title=label or title, url=download_url
+    )
 
 
 def clear_reply_keyboard():
@@ -2744,6 +2790,9 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     url, title = extract_url_and_title(raw)
     if url:
+        if is_spotify_url(url):
+            await queue_spotify_dl(update, context, title=title, url=url)
+            return
         if not is_orpheus_dl_url(url):
             await update.message.reply_text(
                 "Unsupported host for /dl. Use a Tidal, Deezer, Spotify, or Qobuz link."
@@ -4370,6 +4419,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url, title = extract_url_and_title(text)
+    if url and ORPHEUS_DL_ENABLED and is_spotify_url(url):
+        await queue_spotify_dl(update, context, title=title, url=url)
+        return
     if url and ORPHEUS_DL_ENABLED and is_orpheus_dl_url(url):
         await queue_lossless_dl(update, context, title=title, url=url)
         return
