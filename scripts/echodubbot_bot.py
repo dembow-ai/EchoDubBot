@@ -1606,6 +1606,15 @@ async def queue_lossless_dl(
     return await _queue_download_job(update, context, title, url, command)
 
 
+def build_unavailable_reply(known: str, links: list[dict], detail: str = "") -> str:
+    if links:
+        lines = [known, "Not available on Qobuz. Purchase:"]
+        lines.extend(f"• {item['provider']} — {item['url']}" for item in links)
+        return "\n".join(lines)
+    reason = detail.strip() or "No Qobuz release or purchase link was found."
+    return f"{known}\nNot available on Qobuz.\n{reason}"
+
+
 async def queue_spotify_dl(
     update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
 ) -> int:
@@ -1631,14 +1640,8 @@ async def queue_spotify_dl(
         links = await asyncio.to_thread(
             track_resolver.purchase_links, measure_artist, measure_title
         )
-        if links:
-            lines = [f"{known}", "Not available on Qobuz. Purchase:"]
-            lines.extend(f"• {item['provider']} — {item['url']}" for item in links)
-            await note.edit_text("\n".join(lines))
-        else:
-            detail = str(result.get("detail") or "").strip()
-            reason = detail or "No Qobuz release or purchase link was found."
-            await note.edit_text(f"{known}\nNot available on Qobuz.\n{reason}")
+        detail = str(result.get("detail") or "").strip()
+        await note.edit_text(build_unavailable_reply(known, links, detail))
         return 1
 
     await note.edit_text(f"Spotify → {source.capitalize()} · {label}")

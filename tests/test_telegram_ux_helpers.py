@@ -433,6 +433,21 @@ class TelegramUxHelperTests(unittest.TestCase):
 
 
 class DeliveryOrderTests(unittest.TestCase):
+    def test_unavailable_reply_contains_purchase_links(self):
+        bot = load_bot_module()
+        text = bot.build_unavailable_reply(
+            "Portway — Iridium",
+            [
+                {
+                    "provider": "Apple Music",
+                    "url": "https://music.apple.com/us/album/iridium/1810085279?i=1810085281",
+                }
+            ],
+        )
+        self.assertIn("Not available on Qobuz", text)
+        self.assertIn("Apple Music", text)
+        self.assertIn("music.apple.com", text)
+
     def test_spek_image_is_sent_before_audio_document(self):
         script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
         send_fn = script.split("send_for_chat() {", 1)[1].split(
