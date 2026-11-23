@@ -32,6 +32,23 @@ class TagFixTests(unittest.TestCase):
         self.assertEqual(tags["title"], "Fancy Song")
         self.assertEqual(tags["artist"], "Fancy Artist")
 
+    def test_replaces_unrelated_existing_tag_from_filename(self):
+        path = Path("03. Fancy Artist - Fancy Song.flac")
+        with mock.patch.object(
+            mod, "_probe", return_value={"title": "Wrong Song", "artist": "Wrong Artist"}
+        ):
+            tags = mod._tags(path)
+        self.assertEqual(tags["title"], "Fancy Song")
+        self.assertEqual(tags["artist"], "Fancy Artist")
+
+    def test_keeps_richer_existing_tag(self):
+        path = Path("03. Fancy Artist - Fancy Song.flac")
+        with mock.patch.object(
+            mod, "_probe", return_value={"title": "Fancy Song (Live)"}
+        ):
+            tags = mod._tags(path)
+        self.assertEqual(tags["title"], "Fancy Song (Live)")
+
 
 if __name__ == "__main__":
     unittest.main()
