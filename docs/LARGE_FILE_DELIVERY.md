@@ -151,12 +151,14 @@ ECHO_DUB_CROC_STORE_PUBLIC_URL=https://croc-files.echodub-croc.nyc.boxd.sh
 
 The worker uploads to `127.0.0.1:9014`, then rewrites the browser link and the `croc-store-v1` token origin to the public HTTPS host. This keeps the large upload local and avoids the proxy request timeout.
 
+`croc-web` listens on loopback `9015`; nginx listens on `9014` so it can patch the browser bundle. The patch falls back to croc's in-memory downloader when Telegram's in-app browser blocks the File System Access directory picker, instead of reporting `Transfer refused`.
+
 `croc-web` service (worker):
 
 ```bash
 sudo install -d -o boxd -g boxd -m 0700 /var/lib/croc-store
 /opt/croc-web/croc-web \
-  --bind 0.0.0.0:9014 \
+  --bind 127.0.0.1:9015 \
   --store-dir /var/lib/croc-store \
   --store-max-transfer 1GiB \
   --store-quota 5GiB \
@@ -169,12 +171,15 @@ sudo install -d -o boxd -g boxd -m 0700 /var/lib/croc-store
   croc-files.echodub-croc.nyc.boxd.sh
 ```
 
+nginx config: `scripts/vps-music/croc-web-nginx.conf`
+
 Worker files:
 
 - `scripts/vps-music/echodub-croc-worker.py`
 - `scripts/vps-music/echodub-croc-worker.service`
 - `scripts/vps-music/croc-web.service`
-- `croc-web.service` and `/opt/croc-web/croc-web`
+- `scripts/vps-music/croc-web-nginx.conf`
+- `croc-web.service`, `nginx`, and `/opt/croc-web/croc-web`
 - `/etc/echodub-croc-worker.env` with `ECHO_DUB_CROC_WORKER_SECRET`
 
 The worker endpoint is `POST /store` with `X-Croc-Secret`, `X-Croc-Token`, and the raw file body. It rejects files over 1 GB and removes the temporary copy after a successful upload. If the worker is unavailable, the bot falls back to local `croc store` unless `ECHO_DUB_CROC_WORKER_FALLBACK=0`.
