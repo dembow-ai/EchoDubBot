@@ -1,0 +1,444 @@
+#!/usr/bin/env bash
+# After a successful download, optionally send album art, track metadata, and all track files to Telegram.
+# When ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE=1 (set by echodubbot when AIFF + Preview + Del FLAC are all ON),
+# expect post-conversion call: pick new .aiff files, verify sibling .flac files are gone, send AIFF docs.
+set -euo pipefail
+
+PROVIDER="${1:-}"
+MUSIC_HOME="${2:-}"
+MARKER="${3:-}"
+JOB_TITLE="${4:-}"
+
+[[ -n "$PROVIDER" && -n "$MUSIC_HOME" && -n "$MARKER" ]] || exit 2
+[[ -f "$MARKER" ]] || exit 0
+
+ENV_FILE="/root/bots/echodubbot/.env"
+STATE_FILE="/root/bots/echodubbot/send_download_preview.state"
+
+enabled=0
+if [[ -f "$STATE_FILE" ]]; then
+  [[ "$(tr -d "[:space:]" < "$STATE_FILE")" == "1" ]] && enabled=1
+else
+  [[ "${SEND_DOWNLOAD_PREVIEW:-0}" == "1" ]] && enabled=1
+fi
+[[ "$enabled" -eq 1 ]] || exit 0
+
+strict=0
+if [[ "${ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE:-0}" == "1" ]]; then
+  strict=1
+fi
+
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: missing $ENV_FILE"
+  exit 0
+fi
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+# When music-fetch is spawned by echodubbot, it exports the merged .env + bot-managed ids here
+# so dynamic allow-list entries (e.g. from invite links) still match ECHO_DUB_TELEGRAM_CHAT_ID checks.
+IDS="${ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS:-${ALLOWED_CHAT_IDS:-}}"
+if [[ -z "$TOKEN" || -z "$IDS" ]]; then
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no TOKEN or ALLOWED_CHAT_IDS"
+  exit 0
+fi
+
+# echodubbot sets ECHO_DUB_TELEGRAM_CHAT_ID to the chat that queued the job so previews (and
+# failure notices) go only there. If it is missing, do NOT broadcast to every allow-list id
+# (that leaks completions to unrelated users). Opt in for legacy/manual jobs:
+#   ECHO_DUB_TELEGRAM_BROADCAST_ALL=1
+REQ_TRIM="$(echo "${ECHO_DUB_TELEGRAM_CHAT_ID:-}" | xargs)"
+if [[ -z "$REQ_TRIM" ]]; then
+  if [[ "${ECHO_DUB_TELEGRAM_BROADCAST_ALL:-0}" != "1" ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: ECHO_DUB_TELEGRAM_CHAT_ID unset; skip (no broadcast-to-all). Queue from the bot or export ECHO_DUB_TELEGRAM_CHAT_ID, or set ECHO_DUB_TELEGRAM_BROADCAST_ALL=1 to notify every allow-list id."
+    exit 0
+  fi
+fi
+
+if [[ -n "$REQ_TRIM" ]]; then
+  ok=0
+  IFS="," read -r -a _allow <<< "$IDS"
+  for _a in "${_allow[@]}"; do
+    _a="$(echo "$_a" | xargs)"
+    [[ -z "$_a" ]] && continue
+    if [[ "$_a" == "$REQ_TRIM" ]]; then
+      ok=1
+      break
+    fi
+  done
+  if [[ "$ok" -ne 1 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: requester chat ${REQ_TRIM} not in allow-list; skip sends"
+    exit 0
+  fi
+  IDS="$REQ_TRIM"
+fi
+
+case "$PROVIDER" in
+  qobuz) ROOT="$MUSIC_HOME/qobuz" ;;
+  tidal) ROOT="$MUSIC_HOME/tidal" ;;
+  orpheus) ROOT="$MUSIC_HOME/orpheus" ;;
+  *) echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: unknown provider $PROVIDER"; exit 0 ;;
+esac
+[[ -d "$ROOT" ]] || { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: missing $ROOT"; exit 0; }
+
+if [[ "$strict" -eq 1 ]]; then
+  mapfile -t CANDS < <(
+    find "$ROOT" -type f -name "*.aiff" \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
+      | sort -Vu || true
+  )
+  if [[ ${#CANDS[@]} -eq 0 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — no new .aiff after marker (conversion may have failed or not run)"
+    exit 0
+  fi
+else
+  mapfile -t CANDS < <(
+    find "$ROOT" -type f -name "*.flac" \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
+      | sort -Vu || true
+  )
+  if [[ ${#CANDS[@]} -eq 0 ]]; then
+    mapfile -t CANDS < <(
+      find "$ROOT" -type f \( -name "*.m4a" -o -name "*.mp3" \) \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
+        | sort -Vu || true
+    )
+  fi
+  if [[ ${#CANDS[@]} -eq 0 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no new audio files found for this job"
+    exit 0
+  fi
+fi
+
+FIRST="${CANDS[0]}"
+DIR=$(dirname "$FIRST")
+BASE=$(basename "$FIRST")
+
+if [[ "$strict" -eq 1 ]]; then
+  bad=0
+  for f in "${CANDS[@]}"; do
+    if [[ ! -f "$f" || ! -s "$f" ]]; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — AIFF missing or empty: $f"
+      bad=1
+      break
+    fi
+    stem="${f%.aiff}"
+    flac="${stem}.flac"
+    if [[ -f "$flac" ]]; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — FLAC still present (expected removed): $flac"
+      bad=1
+      break
+    fi
+  done
+  if [[ "$bad" -eq 1 ]]; then
+    WARN="EchoDub: preview skipped — strict mode check failed (AIFF missing/empty or FLAC still present)"
+    IFS="," read -r -a id_arr <<< "$IDS"
+    for id in "${id_arr[@]}"; do
+      id="$(echo "$id" | xargs)"
+      [[ -n "$id" ]] || continue
+      curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+        -d "chat_id=${id}" \
+        --data-urlencode "text=${WARN}" >/dev/null || true
+    done
+    exit 0
+  fi
+fi
+
+pick_cover() {
+  local d="$1"
+  local c
+  for c in cover.jpg folder.jpg Cover.jpg cover.jpeg folder.jpeg Cover.jpeg cover.png folder.png Cover.png; do
+    if [[ -f "$d/$c" ]]; then
+      printf "%s\n" "$d/$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+meta() {
+  local f="$1" key="$2"
+  ffprobe -v error -show_entries "format_tags=${key}" -of default=noprint_wrappers=1:nokey=1 "$f" 2>/dev/null | head -1 | tr -d "\r" || true
+}
+
+# Compact track card for Telegram (tags + stream tech). Uses ffprobe only — already on PATH.
+format_meta_card() {
+  local f="$1"
+  # Initialize every local — script runs under `set -u`.
+  local artist="" title="" album="" date="" genre="" trackno=""
+  local codec="" rate="" bits="" chans="" dur_s="" br_bps=""
+  local dur_fmt="" rate_fmt="" bits_fmt="" br_fmt="" line="" tech=""
+  local key="" val=""
+  artist="$(meta "$f" artist)"
+  title="$(meta "$f" title)"
+  album="$(meta "$f" album)"
+  date="$(meta "$f" date)"
+  [[ -z "$date" ]] && date="$(meta "$f" DATE)"
+  [[ -z "$date" ]] && date="$(meta "$f" year)"
+  genre="$(meta "$f" genre)"
+  [[ -z "$genre" ]] && genre="$(meta "$f" GENRE)"
+  trackno="$(meta "$f" track)"
+  [[ -z "$trackno" ]] && trackno="$(meta "$f" TRACK)"
+  [[ -z "$artist" ]] && artist="$(meta "$f" ARTIST)"
+  [[ -z "$title" ]] && title="$(meta "$f" TITLE)"
+  [[ -z "$album" ]] && album="$(meta "$f" ALBUM)"
+  # Orpheus/Deezer often join multi-artists with ";"
+  artist="${artist//;/, }"
+
+  # One lightweight probe for audio stream + format duration/bitrate.
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
+    case "$key" in
+      codec_name) codec="$val" ;;
+      sample_rate) rate="$val" ;;
+      bits_per_raw_sample)
+        if [[ -z "$bits" || "$bits" == "N/A" || "$bits" == "0" ]]; then
+          bits="$val"
+        fi
+        ;;
+      bits_per_sample)
+        if [[ -z "$bits" || "$bits" == "N/A" || "$bits" == "0" ]]; then
+          bits="$val"
+        fi
+        ;;
+      channels) chans="$val" ;;
+      duration) dur_s="$val" ;;
+      bit_rate) br_bps="$val" ;;
+    esac
+  done < <(
+    ffprobe -v error -select_streams a:0 \
+      -show_entries stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample,channels \
+      -show_entries format=duration,bit_rate \
+      -of default=noprint_wrappers=1 \
+      "$f" 2>/dev/null || true
+  )
+
+  if [[ -n "$dur_s" && "$dur_s" != "N/A" ]]; then
+    dur_fmt="$(awk -v s="$dur_s" 'BEGIN {
+      if (s + 0 <= 0) { print ""; exit }
+      m = int(s / 60); sec = int(s % 60);
+      printf "%d:%02d", m, sec
+    }')"
+  else
+    dur_fmt=""
+  fi
+  if [[ -n "$rate" && "$rate" != "N/A" ]]; then
+    rate_fmt="$(awk -v r="$rate" 'BEGIN {
+      if (r + 0 >= 1000) printf "%gkHz", r / 1000;
+      else printf "%sHz", r
+    }')"
+  else
+    rate_fmt=""
+  fi
+  bits_fmt=""
+  if [[ -n "$bits" && "$bits" != "N/A" && "$bits" != "0" ]]; then
+    bits_fmt="${bits}-bit"
+  fi
+  br_fmt=""
+  # Bitrate is noise for lossless codecs; keep it for mp3/aac/etc.
+  case "${codec:-}" in
+    flac|alac|wav|pcm_s16le|pcm_s24le|pcm_s32le|aiff|aifc) ;;
+    *)
+      if [[ -n "$br_bps" && "$br_bps" != "N/A" && "$br_bps" =~ ^[0-9]+$ && "$br_bps" -gt 0 ]]; then
+        br_fmt="$(awk -v b="$br_bps" 'BEGIN { printf "%dk", int((b + 500) / 1000) }')bps"
+      fi
+      ;;
+  esac
+
+  if [[ -n "$artist" || -n "$title" ]]; then
+    line="$(printf "%s — %s" "${artist:-Unknown artist}" "${title:-Unknown title}")"
+  else
+    line="$(basename "$f")"
+  fi
+  [[ -n "$album" ]] && line="$(printf "%s\nAlbum: %s" "$line" "$album")"
+  [[ -n "$trackno" ]] && line="$(printf "%s\nTrack: %s" "$line" "$trackno")"
+  [[ -n "$date" ]] && line="$(printf "%s\nDate: %s" "$line" "$date")"
+  [[ -n "$genre" ]] && line="$(printf "%s\nGenre: %s" "$line" "$genre")"
+
+  local tech=""
+  [[ -n "$dur_fmt" ]] && tech="${tech}${tech:+ · }${dur_fmt}"
+  [[ -n "$codec" && "$codec" != "N/A" ]] && tech="${tech}${tech:+ · }${codec}"
+  [[ -n "$bits_fmt" ]] && tech="${tech}${tech:+ · }${bits_fmt}"
+  [[ -n "$rate_fmt" ]] && tech="${tech}${tech:+ · }${rate_fmt}"
+  if [[ -n "$chans" && "$chans" != "N/A" ]]; then
+    case "$chans" in
+      1) tech="${tech}${tech:+ · }mono" ;;
+      2) tech="${tech}${tech:+ · }stereo" ;;
+      *) tech="${tech}${tech:+ · }${chans}ch" ;;
+    esac
+  fi
+  [[ -n "$br_fmt" ]] && tech="${tech}${tech:+ · }${br_fmt}"
+  [[ -n "$tech" ]] && line="$(printf "%s\n%s" "$line" "$tech")"
+
+  if [[ ${#line} -gt 3900 ]]; then
+    line="${line:0:3897}..."
+  fi
+  printf "%s" "$line"
+}
+
+artist="$(meta "$FIRST" artist)"
+title="$(meta "$FIRST" title)"
+album="$(meta "$FIRST" album)"
+[[ -z "$artist" ]] && artist="$(meta "$FIRST" ARTIST)"
+[[ -z "$title" ]] && title="$(meta "$FIRST" TITLE)"
+[[ -z "$album" ]] && album="$(meta "$FIRST" ALBUM)"
+if [[ -z "$artist" && -z "$title" ]]; then
+  CAPTION="${JOB_TITLE:-$BASE}"
+else
+  CAPTION="$(printf "%s — %s" "${artist:-Unknown artist}" "${title:-Unknown title}")"
+  [[ -n "$album" ]] && CAPTION="$(printf "%s\n%s" "$CAPTION" "$album")"
+fi
+# Telegram caption limit 1024
+if [[ ${#CAPTION} -gt 1000 ]]; then
+  CAPTION="${CAPTION:0:997}..."
+fi
+
+COVER=""
+COVER="$(pick_cover "$DIR" || true)"
+
+MAX_DOC=$((49 * 1024 * 1024))
+
+# Retry transient Telegram limits/network errors so multi-track album previews don't stop after track 1.
+tg_post_retry() {
+  local attempt=0 wait_sec=3 code
+  while [[ "$attempt" -lt 6 ]]; do
+    code="$(curl -sS -o /dev/null -w "%{http_code}" "$@")" || code="000"
+    if [[ "$code" == "200" ]]; then
+      return 0
+    fi
+    if [[ "$code" == "429" ]] || [[ "$code" == "502" ]] || [[ "$code" == "503" ]]; then
+      attempt=$((attempt + 1))
+      sleep "$wait_sec"
+      wait_sec=$((wait_sec + 3))
+      continue
+    fi
+    return 1
+  done
+  return 1
+}
+
+# Spectrogram alongside each audio file (SwagRGB/spek-cli via music-spek-spectrogram).
+# Default ON when unset; set ECHO_DUB_SPEK=0 to disable without redeploying helpers.
+spek_enabled=1
+case "${ECHO_DUB_SPEK:-1}" in
+  0|false|False|FALSE|no|No|NO|off|Off|OFF) spek_enabled=0 ;;
+esac
+
+render_spek_png() {
+  local audio="$1" out=""
+  if [[ "$spek_enabled" -ne 1 ]]; then
+    return 1
+  fi
+  if [[ -x /usr/local/bin/music-spek-spectrogram ]]; then
+    out="$(/usr/local/bin/music-spek-spectrogram "$audio" 2>/dev/null || true)"
+  elif command -v music-spek-spectrogram >/dev/null 2>&1; then
+    out="$(music-spek-spectrogram "$audio" 2>/dev/null || true)"
+  else
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek helper missing; skip spectrogram" >&2
+    return 1
+  fi
+  if [[ -n "$out" && -f "$out" && -s "$out" ]]; then
+    printf "%s\n" "$out"
+    return 0
+  fi
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek render failed for $(basename "$audio"); audio still sent" >&2
+  return 1
+}
+
+send_for_chat() {
+  local id="$1" file="$2" base="$3" size="$4" spek_png="${5:-}" meta_text="${6:-}"
+  id="$(echo "$id" | xargs)"
+  [[ -n "$id" ]] || return 0
+  if [[ -n "${SEND_COVER_ONCE:-}" ]] && [[ "$SEND_COVER_ONCE" == "1" ]] && [[ -n "$COVER" && -f "$COVER" ]]; then
+    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
+      -F "chat_id=${id}" \
+      -F "photo=@${COVER}" \
+      --form-string "caption=${CAPTION}"; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendPhoto failed chat=$id"
+    fi
+  elif [[ -n "${SEND_COVER_ONCE:-}" ]] && [[ "$SEND_COVER_ONCE" == "1" ]]; then
+    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -d "chat_id=${id}" \
+      --data-urlencode "text=${CAPTION}"; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendMessage failed chat=$id"
+    fi
+  fi
+  if [[ "$size" -le "$MAX_DOC" && "$size" -gt 0 ]]; then
+    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
+      -F "chat_id=${id}" \
+      -F "document=@${file};filename=${base}" \
+      --form-string "caption=${base}"; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendDocument failed chat=$id file=$base"
+    fi
+  else
+    local mb=$(( (size + 512*1024) / (1024*1024) ))
+    local msg="FLAC too large for Telegram bot upload (~${mb} MB; limit ~49 MB). Still on VPS:
+${file}"
+    tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -d "chat_id=${id}" \
+      --data-urlencode "text=${msg}" >/dev/null || true
+  fi
+  # Spek PNG after the audio document; failure is warn-only (never blocks audio).
+  if [[ -n "$spek_png" && -f "$spek_png" && -s "$spek_png" ]]; then
+    local spek_caption="spectrogram — ${base}"
+    if [[ ${#spek_caption} -gt 1000 ]]; then
+      spek_caption="${spek_caption:0:997}..."
+    fi
+    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
+      -F "chat_id=${id}" \
+      -F "photo=@${spek_png}" \
+      --form-string "caption=${spek_caption}"; then
+      # Rare: oversized PNG — fall back to document send.
+      if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
+        -F "chat_id=${id}" \
+        -F "document=@${spek_png};filename=${base}.spek.png" \
+        --form-string "caption=${spek_caption}"; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek send failed chat=$id file=$base"
+      fi
+    fi
+  fi
+  # Tags + tech after spek (or after audio if spek skipped). ffprobe only; soft-fail.
+  if [[ -n "$meta_text" ]]; then
+    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -d "chat_id=${id}" \
+      --data-urlencode "text=${meta_text}"; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: metadata send failed chat=$id file=$base"
+    fi
+  fi
+}
+
+IFS="," read -r -a id_arr <<< "$IDS"
+SEND_COVER_ONCE="1"
+SPEK_SENT=0
+SPEK_SKIP=0
+for idx in "${!CANDS[@]}"; do
+  track="${CANDS[$idx]}"
+  tbase=$(basename "$track")
+  tsize=$(stat -c%s "$track" 2>/dev/null || echo 0)
+  spek_png=""
+  if spek_png="$(render_spek_png "$track")"; then
+    :
+  else
+    spek_png=""
+  fi
+  meta_text=""
+  if ! meta_text="$(format_meta_card "$track")"; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: format_meta_card failed for $tbase" >&2
+    meta_text=""
+  fi
+  for id in "${id_arr[@]}"; do
+    send_for_chat "$id" "$track" "$tbase" "$tsize" "$spek_png" "$meta_text" || true
+  done
+  if [[ -n "$spek_png" ]]; then
+    SPEK_SENT=$((SPEK_SENT + 1))
+    rm -f "$spek_png" 2>/dev/null || true
+  else
+    if [[ "$spek_enabled" -eq 1 ]]; then
+      SPEK_SKIP=$((SPEK_SKIP + 1))
+    fi
+  fi
+  SEND_COVER_ONCE="0"
+  # Rate-limit Telegram sends for large jobs (e.g., full EP/album previews).
+  if [[ "$idx" -lt "$(( ${#CANDS[@]} - 1 ))" ]]; then
+    sleep 12
+  fi
+done
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sent preview for ${#CANDS[@]} track(s) (first=${BASE}; strict=${strict}; spek=${spek_enabled}; spek_ok=${SPEK_SENT}; spek_skip=${SPEK_SKIP})"
+exit 0

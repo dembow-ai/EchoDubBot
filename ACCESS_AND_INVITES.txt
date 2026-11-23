@@ -1,0 +1,214 @@
+EchoDubBot — access, invites, and allow-list (operator reference)
+================================================================
+Last aligned with scripts/echodubbot_bot.py (invite-first; /envdisapprove for .env bootstrap ids).
+
+Plain-language summary: see **ACCESS_AND_INVITES_ELI5.txt** in the same folder.
+
+
+Overview
+--------
+• Access is “closed” when ALLOWED_CHAT_IDS in /root/bots/echodubbot/.env is non-empty:
+  only ids in .env plus ids in the bot-managed file may use the bot.
+• New users are added by opening an /invite deep link in a private chat with the bot
+  (their Telegram user id is appended to dynamic_allowed_ids.txt).
+• There is no /approve or /listallowed; use invites to onboard and /disapprove (or
+  /revoke / /deauthorize) to remove someone from the bot-managed file only.
+• /envdisapprove removes an id from ALLOWED_CHAT_IDS inside .env (managers only;
+  inline confirm; schedules a bot restart). Optional: ECHO_DUB_DOTENV_PATH if .env is not
+  the default path below.
+• After /disapprove (or /revoke) removes someone from the dynamic file, if they are no
+  longer on the merged allow-list, their Telegram user id is added to invite_redeem_blocklist.txt
+  so they cannot re-join via a leaked generic /invite link. /envdisapprove also adds that
+  block for the removed id. Managers can clear the block with /inviteallow <id> or issue
+  a personal link: /invite … for <telegram_user_id> (only that account can redeem; creating
+  the link clears the block for that id).
+
+
+Files on the VPS (typical paths)
+--------------------------------
+• /root/bots/echodubbot/.env
+  - ALLOWED_CHAT_IDS=comma-separated chat and/or user ids (bootstrap operators).
+  - Optional: USER_MANAGER_TELEGRAM_IDS=comma-separated user ids who may run /invite,
+    /inviteallow, /invites, /inviterevoke, /disapprove, and /envdisapprove even when you tighten who is “allowed”.
+
+• /root/bots/echodubbot/dynamic_allowed_ids.txt
+  - One numeric Telegram id per line (comments with # allowed).
+  - Merged with ALLOWED_CHAT_IDS for is_allowed, music-fetch preview env, restart
+    notifications, and watchdog (see echodubbot_watchdog.py).
+
+• /root/bots/echodubbot/invite_tokens.json
+  - Active invite tokens (created by /invite). /invites lists them; /inviterevoke
+    removes a token by prefix.
+
+• /root/bots/echodubbot/invite_redeem_blocklist.txt
+  - One numeric Telegram user id per line (comments with # allowed). Users listed here
+    cannot redeem a generic /invite link after a successful /disapprove or /envdisapprove
+    until /inviteallow or a personal /invite … for <id>.
+
+• /root/bots/echodubbot/quota_daily_starts.json
+  - Optional per-user daily queue-start counts (see env below).
+
+• /root/bots/echodubbot/admin_actions_audit.jsonl
+  - Append-only audit for invite_create, invite_redeem, invite_revoke, disapprove,
+    envdisapprove, etc.
+
+
+Commands (Telegram)
+-------------------
+Professional control surfaces
+  /start
+    Shows a product-style home screen. Unknown users see invite/request-access guidance
+    plus buttons to show their ids. Allowed users see queue, search, settings, status,
+    and help shortcuts (download tip: prefer /dl). Managers also see an Admin tools entry.
+
+  /dl
+    Primary Orpheus FLAC download path. Accepts a Tidal/Deezer/Spotify/Qobuz URL, or a
+    text query like `"Artist - Title"` / `"Artist - Album EP"` (optional `album`/`ep`/`lp`
+    flag). Text queries search Tidal and Deezer via Orpheus; only a 100% normalized
+    artist+title match auto-queues (Tidal preferred if both match). Otherwise candidates
+    with URLs are listed — no fuzzy auto-download. Pasting a bare link still uses the
+    legacy music-fetch path.
+
+  /admin
+    Manager-only control center with inline buttons for:
+      • Create invite (default max uses / default expiry)
+      • Active invites
+      • Remove access (prompts for the next numeric Telegram id, then confirms)
+      • Access model
+      • Health check guidance
+      • Audit summary
+      • Clear queue / Stop workers
+    This is the recommended day-to-day interface. The command forms below remain for
+    precise/power-user operations.
+
+  Telegram ⋮ menu
+    Default: compact member commands (start, dl, queue, settings, search, status, id, help).
+    Managers also get admin/invite/selftest. Full operator list appears when DevTools is ON.
+
+Invite onboarding (requires can_manage: see “Who can manage” below)
+  /invite [max_uses] [expiry] [for <telegram_user_id>]
+    Creates a secret token and replies with:
+      https://t.me/<BotUsername>?start=<token>
+    The bot must have an @username in @BotFather or the link cannot be built.
+    ALLOWED_CHAT_IDS must be non-empty (same rule as before: closed bot + extras).
+    Optional trailing “for <id>” binds redemption to that user id only and clears their
+    invite-redeem block if present.
+    Examples:
+      /invite
+      /invite 10
+      /invite 10 7d
+      /invite 5 48h
+      /invite for <TELEGRAM_USER_ID>
+      /invite 10 7d for <TELEGRAM_USER_ID>
+
+  /inviteallow <telegram_user_id>
+    Removes that user id from invite_redeem_blocklist.txt so they may use shared /invite
+    links again (without minting a new token).
+
+  /invites
+    Lists active invites (shortened token, used/max, optional expiry, optional personal→id).
+
+  /inviterevoke <prefix>
+    At least 8 hex characters copied from the token in the URL; must match exactly
+    one active invite.
+
+When someone opens the link, Telegram sends /start <token> in private chat. The bot
+redeems the token, adds their user id to dynamic_allowed_ids.txt (if not already
+allowed), and shows a short confirmation. Invite-only works in private chat, not in
+groups for redemption.
+
+Removal from access (still manual id entry, but not “approve”)
+  /disapprove <telegram_id>   (aliases: /revoke, /deauthorize)
+    Inline confirm. Removes the id from dynamic_allowed_ids.txt only. If they are no
+    longer on the merged allow-list afterward, adds them to invite_redeem_blocklist.txt
+    (blocks generic invite re-entry).
+
+  /envdisapprove <telegram_id>
+    Inline confirm. Removes the id from the ALLOWED_CHAT_IDS= line in .env (same gate as
+    /invite: USER_MANAGER_TELEGRAM_IDS if set). Schedules systemd restart so the process
+    reloads env. Refuses if that would clear ALLOWED_CHAT_IDS completely (open bot). Also
+    adds that id to invite_redeem_blocklist.txt.
+
+Help
+  /accesshelp
+    Markdown summary of access, invites, managers, quotas, /id.
+
+  /accessdoc
+    Sends this file (ACCESS_AND_INVITES.txt) as a Telegram document. Same permission
+    gate as /invite (USER_MANAGER_TELEGRAM_IDS if set, else any allowed user).
+    Deploy the file to the server path (default /root/bots/echodubbot/ACCESS_AND_INVITES.txt)
+    or set ECHO_DUB_ACCESS_DOC_PATH in .env.
+
+Other unchanged commands: /start, /help, /settings, /queue, music pipeline, /selftest,
+/stop, /restart, /refreshui, etc.
+
+
+Who can manage invites, /inviteallow, /disapprove, and /envdisapprove
+---------------------------------------------------------------------
+• If USER_MANAGER_TELEGRAM_IDS is set: only those numeric user ids.
+• If unset and ALLOWED_CHAT_IDS is non-empty: any user who already passes is_allowed.
+• If ALLOWED_CHAT_IDS is empty (open bot): management commands are disabled unless you
+  set USER_MANAGER_TELEGRAM_IDS (same pattern as before).
+
+
+Environment variables (invites)
+--------------------------------
+ECHO_DUB_INVITE_DEFAULT_MAX_USES     default 1 (uses per link if not overridden on /invite)
+ECHO_DUB_INVITE_DEFAULT_EXPIRE_HOURS default 0 (0 = no default expiry)
+ECHO_DUB_INVITE_MAX_USES_CAP         default 500 (hard cap per link)
+ECHO_DUB_INVITE_MAX_ACTIVE           default 50 (max concurrent unused invite records)
+ECHO_DUB_DOTENV_PATH                 optional; path to .env edited by /envdisapprove (default
+                                     /root/bots/echodubbot/.env).
+
+
+Environment variables (optional quotas)
+---------------------------------------
+ECHO_DUB_MAX_CONCURRENT_PER_USER       0 = off; otherwise max “active” jobs matched to
+                                       the user via queue event fields (see code).
+ECHO_DUB_MAX_STARTS_PER_USER_PER_DAY   0 = off; otherwise max successful music-fetch
+                                       starts per UTC day per user.
+
+
+Pipeline / previews
+-------------------
+• music-fetch receives ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS (merged .env + dynamic) so
+  music-telegram-post-download still accepts ECHO_DUB_TELEGRAM_CHAT_ID for the requester
+  after sourcing .env (see scripts/vps-music/music-telegram-post-download).
+
+• music-telegram-post-download only sends when ECHO_DUB_TELEGRAM_CHAT_ID is set (the bot
+  sets it per job). If it is unset, the script exits without messaging anyone, unless you
+  opt in with ECHO_DUB_TELEGRAM_BROADCAST_ALL=1 (legacy “notify every allow-list id”).
+
+• Spectrogram PNGs: after each audio document, music-telegram-post-download calls
+  music-spek-spectrogram (spek-cli; ffmpeg showspectrumpic fallback) and sendPhotos the
+  image to the same requester chat. Default ON (ECHO_DUB_SPEK unset or 1). Set
+  ECHO_DUB_SPEK=0 in /root/bots/echodubbot/.env to disable. Failures warn and still send audio.
+  One-time install: bash scripts/vps-music/install-spek-cli.sh → /usr/local/bin/spek-cli.
+
+• If job-complete text still goes to unrelated users, check other VPS helpers (music-fetch,
+  music-notify-send, etc.): they must forward ECHO_DUB_TELEGRAM_CHAT_ID to child processes
+  or target only that chat — that text is not produced by echodubbot_bot.py in this repo.
+
+• Restart “Restarted & Ready to Go” notifications iterate merged ids (.env + dynamic file)
+  in the bash snippet inside echodubbot_bot.py.
+
+
+Watchdog bot (echodubbot_watchdog.py)
+-------------------------------------
+• WATCHDOG_ALLOWED_CHAT_IDS is merged with the same dynamic_allowed_ids.txt used by the
+  main bot, so users who joined via invite can use the watchdog without a separate env line
+  (if their id is in the dynamic file).
+
+
+Security notes
+--------------
+• Treat invite URLs like passwords: anyone with the full URL can redeem until max uses
+  or expiry. Use /inviterevoke if a link leaks.
+• Deep-link payload length is bounded by Telegram; tokens are fixed-length hex from the bot.
+
+
+Deploy reminder
+---------------
+After changing echodubbot_bot.py on the VPS: update /root/bots/echodubbot/bot.py (or your
+unit’s ExecStart path), restart systemd unit echodubbot, and deploy helper script updates
+if you changed music-telegram-post-download.

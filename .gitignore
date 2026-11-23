@@ -1,0 +1,17 @@
+.cursor/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+loginstorage.bin
+
+# Not part of EchoDubBot / music pipeline
+clothbase-main-crawlee/
+clothbase-admin-crawlee/
+studiomaydit-crawlee/
+backups/
+Untitled
+*.zip

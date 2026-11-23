@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""
+Search Tidal + Deezer via Orpheus sessions and emit JSON for EchoDubBot /dl.
+
+Usage:
+  orpheus-search-json "Artist - Title" [kind] [limit]
+  kind: track|album   (default: track)
+  limit: max results per service (default: 8)
+
+Env:
+  ORPHEUS_HOME  default /root/apps/orpheusdl
+
+Stdout: JSON object with per-service candidate lists.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any
+
+
+ORPHEUS_HOME = os.environ.get("ORPHEUS_HOME", "/root/apps/orpheusdl").rstrip("/")
+
+
+
+def _reexec_under_orpheus_venv() -> None:
+    """Ensure Orpheus deps (modules, utils) load from the Orpheus venv."""
+    venv_py = os.path.join(ORPHEUS_HOME, ".venv", "bin", "python3")
+    venv_prefix = os.path.join(ORPHEUS_HOME, ".venv")
+    if not os.path.isfile(venv_py):
+        return
+    # Do not realpath()/samefile(): venv python often symlinks to system python3.X.
+    if os.path.abspath(sys.prefix) == os.path.abspath(venv_prefix):
+        return
+    os.execv(venv_py, [venv_py, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+_reexec_under_orpheus_venv()
+
+def _url_for(service: str, kind: str, result_id: str) -> str:
+    rid = str(result_id).strip()
+    if service == "tidal":
+        if kind == "album":
+            return f"https://tidal.com/browse/album/{rid}"
+        return f"https://tidal.com/browse/track/{rid}"
+    if service == "deezer":
+        if kind == "album":
+            return f"https://www.deezer.com/album/{rid}"
+        return f"https://www.deezer.com/track/{rid}"
+    return ""
+
+
+def _serialize(service: str, kind: str, item: Any) -> dict:
+    artists = list(item.artists or []) if getattr(item, "artists", None) else []
+    primary = artists[0] if artists else ""
+    title = (item.name or "").strip()
+    extra = ""
+    additional = getattr(item, "additional", None)
+    if isinstance(additional, (list, tuple)):
+        extra = ", ".join(str(x) for x in additional if x)
+    elif additional:
+        extra = str(additional)
+    return {
+        "service": service,
+        "kind": kind,
+        "id": str(item.result_id),
+        "title": title,
+        "artist": primary,
+        "artists": artists,
+        "year": getattr(item, "year", None),
+        "duration": getattr(item, "duration", None),
+        "explicit": bool(getattr(item, "explicit", False)),
+        "extra": extra,
+        "url": _url_for(service, kind, item.result_id),
+    }
+
+
+def search(query: str, kind: str = "track", limit: int = 8) -> dict:
+    kind = (kind or "track").strip().lower()
+    if kind not in {"track", "album"}:
+        kind = "track"
+    limit = max(1, min(int(limit or 8), 20))
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("empty query")
+
+    if ORPHEUS_HOME not in sys.path:
+        sys.path.insert(0, ORPHEUS_HOME)
+    os.chdir(ORPHEUS_HOME)
+
+    from orpheus.core import Orpheus  # noqa: WPS433
+    from utils.models import DownloadTypeEnum  # noqa: WPS433
+
+    query_type = (
+        DownloadTypeEnum.album if kind == "album" else DownloadTypeEnum.track
+    )
+    orpheus = Orpheus()
+    services: dict[str, list[dict]] = {"tidal": [], "deezer": []}
+    errors: dict[str, str] = {}
+
+    for name in ("tidal", "deezer"):
+        try:
+            mod = orpheus.load_module(name)
+            raw = mod.search(query_type, query, limit=limit) or []
+            services[name] = [_serialize(name, kind, item) for item in raw[:limit]]
+        except Exception as exc:  # noqa: BLE001
+            errors[name] = str(exc)
+            services[name] = []
+
+    return {
+        "query": query,
+        "kind": kind,
+        "limit": limit,
+        "services": services,
+        "errors": errors,
+    }
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in {"-h", "--help"}:
+        print(
+            "Usage: orpheus-search-json \"Artist - Title\" [track|album] [limit]",
+            file=sys.stderr,
+        )
+        return 2
+    query = argv[1]
+    kind = argv[2] if len(argv) > 2 else "track"
+    limit = int(argv[3]) if len(argv) > 3 else 8
+    try:
+        payload = search(query, kind=kind, limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 1
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

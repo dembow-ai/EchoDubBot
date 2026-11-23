@@ -1,0 +1,115 @@
+# Deploys scripts/echodubbot_bot.py → /root/bots/echodubbot/bot.py, copies operator
+# ACCESS_*.txt and scripts/vps_reset_allowlist_keep_one.py into the bot directory,
+# and restarts echodubbot.
+#
+# Alternative: run the job ON the VPS with a self-hosted runner — deploy-echodubbot-selfhosted.yml
+# (see docs/DEPLOY_SELF_HOSTED_RUNNER.md). Disable ONE of these workflows to avoid double deploys.
+#
+# Add repository secrets (Settings → Secrets and variables → Actions):
+#   ECHODUB_VPS_HOST
+#   ECHODUB_VPS_USER
+#   ECHODUB_VPS_SSH_KEY   (full PEM; dedicated deploy key on the VPS)
+
+name: Deploy EchoDub bot to VPS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/echodubbot_bot.py"
+      - "scripts/track_resolver.py"
+      - "ACCESS_AND_INVITES.txt"
+      - "ACCESS_AND_INVITES_ELI5.txt"
+      - "scripts/vps_reset_allowlist_keep_one.py"
+      - ".github/workflows/deploy-echodubbot.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: echodubbot-vps-deploy
+  cancel-in-progress: true
+
+jobs:
+  # Secrets cannot be used reliably in job-level `if:`; use a tiny gate + outputs.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      deployable: ${{ steps.check.outputs.deployable }}
+    steps:
+      - id: check
+        env:
+          H: ${{ secrets.ECHODUB_VPS_HOST }}
+          U: ${{ secrets.ECHODUB_VPS_USER }}
+          K: ${{ secrets.ECHODUB_VPS_SSH_KEY }}
+        run: |
+          if [ -n "$H" ] && [ -n "$U" ] && [ -n "$K" ]; then
+            echo "deployable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deployable=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::VPS deploy skipped — add Actions secrets ECHODUB_VPS_HOST, ECHODUB_VPS_USER, and ECHODUB_VPS_SSH_KEY to enable automatic deploy."
+          fi
+
+  deploy:
+    needs: gate
+    if: needs.gate.outputs.deployable == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add VPS host keys (known_hosts)
+        env:
+          ECHODUB_VPS_HOST: ${{ secrets.ECHODUB_VPS_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keyscan -t rsa,ecdsa,ed25519 -H "$ECHODUB_VPS_HOST" >> ~/.ssh/known_hosts
+
+      - name: Upload bot script and operator access docs
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.ECHODUB_VPS_HOST }}
+          username: ${{ secrets.ECHODUB_VPS_USER }}
+          key: ${{ secrets.ECHODUB_VPS_SSH_KEY }}
+          source: "scripts/echodubbot_bot.py,scripts/track_resolver.py,scripts/vps_reset_allowlist_keep_one.py,ACCESS_AND_INVITES.txt,ACCESS_AND_INVITES_ELI5.txt"
+          target: "/root/"
+          timeout: 120s
+          command_timeout: 5m
+          overwrite: true
+
+      - name: Install bot.py, access docs, restart, verify
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.ECHODUB_VPS_HOST }}
+          username: ${{ secrets.ECHODUB_VPS_USER }}
+          key: ${{ secrets.ECHODUB_VPS_SSH_KEY }}
+          timeout: 120s
+          command_timeout: 5m
+          script_stop: true
+          script: |
+            set -euxo pipefail
+            install -m 0644 /root/echodubbot_bot.py /root/bots/echodubbot/bot.py
+            install -m 0644 /root/track_resolver.py /root/bots/echodubbot/track_resolver.py
+            VRS=""
+            for p in /root/vps_reset_allowlist_keep_one.py /root/scripts/vps_reset_allowlist_keep_one.py; do
+              if [ -f "$p" ]; then VRS="$p"; break; fi
+            done
+            if [ -z "$VRS" ]; then
+              echo "vps_reset_allowlist_keep_one.py missing after SCP (try /root or /root/scripts)"
+              ls -la /root /root/scripts 2>/dev/null || true
+              exit 1
+            fi
+            install -m 0755 "$VRS" /root/bots/echodubbot/vps_reset_allowlist_keep_one.py
+            install -m 0644 /root/ACCESS_AND_INVITES.txt /root/bots/echodubbot/ACCESS_AND_INVITES.txt
+            install -m 0644 /root/ACCESS_AND_INVITES_ELI5.txt /root/bots/echodubbot/ACCESS_AND_INVITES_ELI5.txt
+            systemctl restart echodubbot
+            sleep 2
+            systemctl is-active echodubbot
+            if [ -x /root/bots/echodubbot/.venv/bin/python ]; then
+              /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py
+            else
+              python3 -m py_compile /root/bots/echodubbot/bot.py
+            fi
+            echo "Deploy OK"

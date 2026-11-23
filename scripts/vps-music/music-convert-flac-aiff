@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Convert FLAC -> AIFF for files created after job marker.
+# Optionally removes FLAC after successful AIFF (state + MUSIC_DELETE_FLAC_AFTER_AIFF).
+# Verifies FLAC is absent after rm when delete mode is on.
+# Install: sudo cp music-convert-flac-aiff /usr/local/bin/music-convert-flac-aiff && sudo chmod +x /usr/local/bin/music-convert-flac-aiff
+set -euo pipefail
+PROVIDER="${1:-}"
+MUSIC_HOME="${2:-}"
+MARKER="${3:-}"
+
+[[ -n "$PROVIDER" && -n "$MUSIC_HOME" && -n "$MARKER" ]] || exit 2
+[[ -f "$MARKER" ]] || exit 0
+
+DELETE_FLAC_STATE="/root/bots/echodubbot/delete_flac_after_aiff.state"
+DELETE_FLAC=0
+if [[ -f "$DELETE_FLAC_STATE" ]]; then
+  [[ "$(tr -d "[:space:]" < "$DELETE_FLAC_STATE")" == "1" ]] && DELETE_FLAC=1
+else
+  [[ "${MUSIC_DELETE_FLAC_AFTER_AIFF:-0}" == "1" ]] && DELETE_FLAC=1
+fi
+
+case "$PROVIDER" in
+  qobuz) ROOT="$MUSIC_HOME/qobuz" ;;
+  tidal) ROOT="$MUSIC_HOME/tidal" ;;
+  *)
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: skip (provider=$PROVIDER)"
+    exit 0
+    ;;
+esac
+
+[[ -d "$ROOT" ]] || { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: missing dir $ROOT"; exit 0; }
+
+# Prefer mtime (-newer); also match ctime (-cnewer). Extractors often preserve embedded
+# FLAC mtimes, so only one track can look "newer" than the job marker while the rest are skipped.
+mapfile -t FILES < <(
+  find "$ROOT" -type f -name "*.flac" \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
+    | LC_ALL=C sort -u || true
+)
+COUNT=${#FILES[@]}
+
+if [[ "$COUNT" -eq 0 ]]; then
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: no new FLAC files after marker (nothing to convert)"
+  exit 0
+fi
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: ${COUNT} FLAC file(s) -> AIFF (sequential, nice); delete FLAC after AIFF=$DELETE_FLAC"
+
+pick_cover() {
+  local dir="$1"
+  local cand
+  for cand in cover.jpg folder.jpg Cover.jpg cover.jpeg folder.jpeg Cover.jpeg cover.png folder.png Cover.png; do
+    if [[ -f "$dir/$cand" ]]; then
+      printf "%s\n" "$dir/$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+FAIL=0
+i=0
+for flac in "${FILES[@]}"; do
+  i=$((i + 1))
+  aiff="${flac%.flac}.aiff"
+  base=$(basename "$flac")
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: [$i/${COUNT}] $base"
+  dir=$(dirname "$flac")
+  cover=$(pick_cover "$dir" || true)
+  HAS_V=$(ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$flac" 2>/dev/null | head -1 || true)
+
+  cmd_ok=0
+  if [[ -n "$cover" ]]; then
+    if nice -n 10 ffmpeg -nostdin -v error -y -i "$flac" -i "$cover" \
+      -map 0:a -map 1 -map_metadata 0 \
+      -c:a pcm_s16be -ar 44100 -ac 2 \
+      -c:v mjpeg -disposition:v:0 attached_pic \
+      -write_id3v2 1 -id3v2_version 3 \
+      "$aiff" 2>&1; then
+      cmd_ok=1
+    fi
+  elif [[ -n "$HAS_V" ]]; then
+    if nice -n 10 ffmpeg -nostdin -v error -y -i "$flac" \
+      -map 0 -map_metadata 0 \
+      -c:a pcm_s16be -ar 44100 -ac 2 \
+      -c:v copy \
+      -write_id3v2 1 -id3v2_version 3 \
+      "$aiff" 2>&1; then
+      cmd_ok=1
+    fi
+  else
+    if nice -n 10 ffmpeg -nostdin -v error -y -i "$flac" \
+      -map 0:a -map_metadata 0 \
+      -c:a pcm_s16be -ar 44100 -ac 2 \
+      -write_id3v2 1 -id3v2_version 3 \
+      "$aiff" 2>&1; then
+      cmd_ok=1
+    fi
+  fi
+
+  if [[ "$cmd_ok" -eq 1 ]] && [[ -f "$aiff" && -s "$aiff" ]]; then
+    :
+  elif [[ "$cmd_ok" -eq 1 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: AIFF missing or empty after ffmpeg: $aiff"
+    cmd_ok=0
+  fi
+
+  if [[ "$cmd_ok" -eq 1 ]] && [[ "$DELETE_FLAC" -eq 1 ]]; then
+    rm -f "$flac"
+    if [[ -e "$flac" ]]; then
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: ERROR: FLAC still exists after rm: $flac"
+      FAIL=1
+    else
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: removed FLAC after AIFF: $base"
+    fi
+  elif [[ "$cmd_ok" -eq 1 ]] && [[ "$DELETE_FLAC" -ne 1 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: kept FLAC (delete-after-AIFF off): $base"
+  fi
+
+  if [[ "$cmd_ok" -ne 1 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: FAILED: $flac"
+    FAIL=1
+  fi
+done
+
+if [[ "$FAIL" -ne 0 ]]; then
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: finished with errors"
+  exit 1
+fi
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] music-convert: all conversions OK"
+exit 0

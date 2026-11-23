@@ -1,0 +1,50 @@
+EchoDub — super short how it works
+====================================
+
+What do I send the bot?
+-----------------------
+• Best: `/dl` plus a music link (Tidal or Deezer work today),
+  or a quoted title: `/dl "Artist - Song"` (searches Tidal + Deezer;
+  exact match queues itself — otherwise tap a candidate button).
+• Album: `/dl "Artist - Album" album`
+• Pasting a link alone still uses an older fallback path — prefer `/dl`.
+
+Everyday commands (most people)
+-------------------------------
+• `/start` — home buttons
+• `/dl` — download (recommended)
+• `/queue` — see what’s downloading
+• `/settings` — preview (audio + spectrogram); DevTools for operators
+• `/status` · `/id` — your session / Telegram numbers (private to you)
+• `/help` — short guide
+• Menu looks wrong / old sticky buttons? `/start` or `/refreshui`
+
+Who can use the bot?
+--------------------
+• A small trusted list lives in the server `.env` (`ALLOWED_CHAT_IDS`) — never commit that file.
+• Everyone else gets in only with an **invite link** from a manager.
+
+How do I invite a friend?
+-------------------------
+1. You must be a **manager**.
+2. `/admin` → Create invite, or send `/invite`.
+3. Share the `t.me/…?start=…` link (treat it like a password).
+4. They open it and tap Start.
+
+Who is a manager?
+-----------------
+• If the server has `USER_MANAGER_TELEGRAM_IDS` set, only those people.
+• If that setting is empty, anyone already allowed can manage invites.
+• Do not paste real ids into git or docs — use `/id` in Telegram only.
+
+How do we remove someone?
+-------------------------
+• `/disapprove` (or `/revoke`) and confirm — removes bot-managed / invite users.
+• Trusted `.env` bootstrap ids need `/envdisapprove` or a server edit (managers / ops).
+
+Why don’t downloads spam everyone?
+----------------------------------
+• Previews go only to the person who queued the job.
+
+That’s it: use `/dl`, invite with `/admin` / `/invite`, keep the list small.
+Never put tokens, `.env` contents, or your Telegram id into GitHub.

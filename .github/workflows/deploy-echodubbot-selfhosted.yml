@@ -1,0 +1,70 @@
+# Runs on YOUR VPS via a GitHub Actions self-hosted runner (same repo triggers).
+# Disable deploy-echodubbot.yml when using this workflow to avoid double deploys.
+#
+# Setup: docs/DEPLOY_SELF_HOSTED_RUNNER.md
+# Runner labels must match runs-on below (default: self-hosted + echodubbot).
+
+name: Deploy EchoDub bot (self-hosted VPS)
+
+# Before enabling push: register a self-hosted runner with labels [self-hosted, echodubbot].
+# Otherwise push-triggered jobs stay "Waiting for a runner". Uncomment the push block when ready.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/echodubbot_bot.py"
+      - "scripts/track_resolver.py"
+      - "scripts/vps-music/**"
+      - "ACCESS_AND_INVITES.txt"
+      - "ACCESS_AND_INVITES_ELI5.txt"
+      - "scripts/vps_reset_allowlist_keep_one.py"
+      - ".github/workflows/deploy-echodubbot-selfhosted.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: echodubbot-vps-deploy-selfhosted
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, echodubbot]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install files and restart echodubbot
+        run: |
+          set -euxo pipefail
+          sudo install -m 0644 scripts/echodubbot_bot.py /root/bots/echodubbot/bot.py
+          sudo install -m 0644 scripts/track_resolver.py /root/bots/echodubbot/track_resolver.py
+          sudo install -m 0755 scripts/vps_reset_allowlist_keep_one.py /root/bots/echodubbot/vps_reset_allowlist_keep_one.py
+          sudo install -m 0644 ACCESS_AND_INVITES.txt /root/bots/echodubbot/ACCESS_AND_INVITES.txt
+          sudo install -m 0644 ACCESS_AND_INVITES_ELI5.txt /root/bots/echodubbot/ACCESS_AND_INVITES_ELI5.txt
+          # Only helpers NOPASSWD-allowed for github-runner (see /etc/sudoers.d/echodubbot-runner).
+          for pair in \
+            "scripts/vps-music/music-orpheus-dl:/usr/local/bin/music-orpheus-dl" \
+            "scripts/vps-music/music-telegram-post-download:/usr/local/bin/music-telegram-post-download" \
+            "scripts/vps-music/music-spek-spectrogram:/usr/local/bin/music-spek-spectrogram" \
+            "scripts/vps-music/music-run-download:/usr/local/bin/music-run-download" \
+            "scripts/vps-music/music-convert-flac-aiff:/usr/local/bin/music-convert-flac-aiff" \
+            "scripts/vps-music/qobuz-search-json:/usr/local/bin/qobuz-search-json" \
+            "scripts/vps-music/orpheus-search-json:/usr/local/bin/orpheus-search-json"
+          do
+            src="${pair%%:*}"
+            dest="${pair##*:}"
+            if [ -f "$src" ]; then
+              sudo install -m 0755 "$src" "$dest"
+            fi
+          done
+          sudo systemctl restart echodubbot
+          sleep 2
+          sudo systemctl is-active echodubbot
+          if [ -x /root/bots/echodubbot/.venv/bin/python ]; then
+            sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py
+          else
+            sudo python3 -m py_compile /root/bots/echodubbot/bot.py
+          fi
+          echo "Deploy OK (self-hosted)"

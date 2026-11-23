@@ -1,0 +1,277 @@
+# EchoDubBot
+
+Telegram bot for **trusted members** to download **FLAC** on a Linux VPS.
+
+- **Primary path:** `/dl` → **Orpheus** (Tidal / Deezer today; text search + optional tap-to-queue)
+- **Previews:** audio document + optional [spek-cli](https://github.com/SwagRGB/spek-cli) spectrogram (requester chat only)
+- **Access:** invite-first allow-list (`/invite`, `/admin`)
+- **Legacy (optional):** bare-link **music-fetch** → qobuz-dl / tidalwave, AIFF conversion (DevTools)
+
+Repository: [github.com/dembow-ai/EchoDubBot](https://github.com/dembow-ai/EchoDubBot)
+
+**Day-to-day Telegram guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md)  
+**Access (plain language):** [ACCESS_AND_INVITES_ELI5.txt](ACCESS_AND_INVITES_ELI5.txt)  
+**Access (operators):** [ACCESS_AND_INVITES.txt](ACCESS_AND_INVITES.txt)  
+**Self-hosted deploy:** [docs/DEPLOY_SELF_HOSTED_RUNNER.md](docs/DEPLOY_SELF_HOSTED_RUNNER.md)
+
+---
+
+## Secrets & privacy (read this)
+
+Never commit or paste into git / Issues / PR descriptions:
+
+| Keep private | Where it belongs |
+|--------------|------------------|
+| `TELEGRAM_BOT_TOKEN` | VPS `/root/bots/echodubbot/.env` only |
+| `ALLOWED_CHAT_IDS`, `USER_MANAGER_TELEGRAM_IDS` | Same `.env` (numeric ids — treat as sensitive) |
+| Fireworks / other API keys | `.env` |
+| Orpheus sessions (`loginstorage.bin`, ARL, passwords) | Orpheus `config/` on the VPS — not this repo |
+| Invite deep links with live tokens | Share in Telegram privately; revoke when done |
+| Real Telegram user/chat ids | Shown by `/id` **in your chat** — do not put them in README, commits, or screenshots you publish |
+
+Docs here use placeholders only, e.g. `<YOUR_TELEGRAM_USER_ID>`, never real values.
+
+Example `.env` shape (placeholders only):
+
+```bash
+TELEGRAM_BOT_TOKEN=<FROM_BOTFATHER>
+ALLOWED_CHAT_IDS=<YOUR_TELEGRAM_USER_ID>
+# Optional: restrict invite tools
+# USER_MANAGER_TELEGRAM_IDS=<YOUR_TELEGRAM_USER_ID>
+# ECHO_DUB_ORPHEUS_DL=1
+# ECHO_DUB_SPEK=1
+```
+
+`.env` must stay in `.gitignore`. If a token leaks: BotFather → revoke API token; rotate Orpheus sessions as needed.
+
+---
+
+## For beginners: create your bot with BotFather
+
+You only need the normal **Telegram** app. No coding is required for this part.
+
+### 1. What you are making
+
+A **bot** is a special Telegram account that runs your software on a **server**. People talk to the bot; your server downloads and replies. **BotFather** (`@BotFather`) creates bots.
+
+### 2. Create a bot
+
+1. Open **@BotFather** → `/newbot`
+2. Pick a display name, then a username ending in `bot`
+3. Save the **`TELEGRAM_BOT_TOKEN`** — treat it like a password (never commit it)
+4. Open your bot’s `t.me/…` link and tap **Start**
+
+### 3. Find your Telegram user id (to lock access)
+
+A **user id** is a long number Telegram assigns (not your @username).
+
+1. Temporarily leave `ALLOWED_CHAT_IDS` empty **only for a quick test**, or message the bot once it is live and use **`/id`**
+2. Put **your** id(s) into the VPS `.env` as `ALLOWED_CHAT_IDS`
+3. Restart the bot — do **not** publish that number
+
+**Groups:** you need the **group chat id** (often negative). Use `/id` in the group after the bot can see messages.
+
+### 4. Security reminder
+
+- Empty `ALLOWED_CHAT_IDS` → anyone who finds the bot can queue work on **your** server  
+- Never commit `.env`, tokens, or allow-list ids  
+
+---
+
+## Bot usage (quick)
+
+| Action | How |
+|--------|-----|
+| Download | `/dl <url>` or `/dl "Artist - Title"` |
+| Queue | `/queue` or `/start` → Queue |
+| Preview / Spek palette & size | `/settings` → Spek… |
+| Invite a friend | Managers: `/admin` → Create invite, or `/invite` |
+| Refresh menus | `/refreshui` |
+
+Member ⋮ menu: `start` · `dl` · `queue` · `settings` · `status` · `id` · `help`  
+Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator commands.
+
+**`/dl` notes**
+
+- URL hosts for Orpheus: Tidal, Deezer (Spotify / Qobuz only if modules + auth exist on the VPS)
+- Text search: Tidal + Deezer; **exact** normalized match auto-queues (Tidal preferred if both); else tap a button
+- Orpheus path is **FLAC-only** (AIFF toggles apply only to legacy music-fetch)
+
+---
+
+## Architecture
+
+### Primary (Orpheus `/dl`)
+
+```
+Telegram → echodubbot_bot.py
+         → /dl URL or text search (orpheus-search-json)
+         → music-orpheus-dl → Orpheus CLI → /srv/music/orpheus/*.flac
+         → music-telegram-post-download (+ optional spek PNG)
+         → music-event-log → /root/music-automation/events.jsonl  (/queue)
+```
+
+### Legacy (optional)
+
+```
+Paste Qobuz/Tidal URL or legacy /search
+  → music-fetch → qobuz-fetch | tidal-fetch
+  → music-run-download → qobuz-dl | tidalwave
+  → optional AIFF / delete FLAC / preview
+```
+
+You host **Orpheus** (and optionally music-fetch) yourself. This repo supplies the bot + VPS helper scripts.
+
+---
+
+## What this repository contains
+
+| Path | Purpose |
+|------|---------|
+| `scripts/echodubbot_bot.py` | Telegram bot: `/dl`, invites, queue, settings, compact UX |
+| `scripts/vps-music/music-orpheus-dl` | Orpheus download worker (FLAC staging + event log + preview) |
+| `scripts/vps-music/orpheus-search-json` | Tidal + Deezer catalog search for text `/dl` |
+| `scripts/vps-music/music-telegram-post-download` | Cover + audio + optional spek photo (requester chat) |
+| `scripts/vps-music/music-spek-spectrogram` | spek-cli / ffmpeg spectrogram helper |
+| `scripts/vps-music/install-spek-cli.sh` | Build spek-cli on the VPS (ARM64-friendly) |
+| `scripts/vps-music/music-run-download` | Legacy music-fetch orchestrator |
+| `scripts/vps-music/music-convert-flac-aiff` | Legacy FLAC→AIFF |
+| `scripts/vps-music/qobuz-search-json` | Legacy `/search` helper |
+| `scripts/echodubbot_watchdog.py` | Optional second bot for systemd watching |
+| `docs/USER_GUIDE.md` | Member-facing usage |
+| `docs/DEPLOY_SELF_HOSTED_RUNNER.md` | GitHub Actions on your VPS (Path B) |
+| `ACCESS_AND_INVITES*.txt` | Invite / allow-list notes |
+| `requirements.txt` | Bot Python deps |
+
+---
+
+## Simple install order
+
+| Step | What |
+|------|------|
+| 1 | Create bot with BotFather; keep token private |
+| 2 | Linux VPS with disk for music |
+| 3 | Python 3.10+, ffmpeg, curl; install Orpheus under e.g. `/root/apps/orpheusdl` |
+| 4 | Clone repo; `pip install -r requirements.txt` |
+| 5 | Install helpers from `scripts/vps-music/` to `/usr/local/bin` (see below) |
+| 6 | Create **`.env` on the VPS only** with token + allow-list placeholders filled with **your** ids |
+| 7 | Deploy `echodubbot_bot.py` → `/root/bots/echodubbot/bot.py` + systemd |
+| 8 | Auth Orpheus services on the VPS (GUI sync or local login) — never commit sessions |
+| 9 | `/start` → `/dl` a short test track |
+
+Optional: legacy **music-fetch** pipeline if you still want bare-link Qobuz/Tidal via qobuz-dl / tidalwave.
+
+---
+
+## Server prerequisites
+
+| Component | Why |
+|-----------|-----|
+| Python 3.10+ | Bot |
+| ffmpeg | Spek fallback / legacy AIFF |
+| spek-cli | Spectrogram previews (`install-spek-cli.sh`) |
+| OrpheusDL + modules | `/dl` downloads |
+| curl, bash | Helpers |
+| Disk under `/srv/music` | Staging FLACs + logs |
+
+Legacy extras: `qobuz-dl`, tidalwave/Node, `music-fetch` / `music-job-wrapper` / `music-event-log` (you maintain those).
+
+---
+
+## Bot configuration
+
+Path: **`/root/bots/echodubbot/.env`** (never committed).
+
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `TELEGRAM_BOT_TOKEN` | Yes | From BotFather |
+| `ALLOWED_CHAT_IDS` | Strongly recommended | Bootstrap user/chat ids |
+| `USER_MANAGER_TELEGRAM_IDS` | Optional | Who may run invite / disapprove / selftest |
+| `ECHO_DUB_ORPHEUS_DL` | Optional | `0` disables `/dl` (default on if unset/1) |
+| `ECHO_DUB_SPEK` | Optional | `0` disables spectrograms (default on; also `/settings` → Spek…) |
+| `ECHO_DUB_SPEK_PALETTE` / `_LOG` / `_ROLLOFF` / `_WIDTH` / `_HEIGHT` | Optional | Defaults until `spek_prefs.json` is set from Spek… |
+| `FIREWORKS_API_KEY` | Optional | Free-text intent classifier (off if unset) |
+
+State files under `/root/bots/echodubbot/*.state` override some toggles from Telegram `/settings`.
+
+**Per-job targeting:** the bot sets `ECHO_DUB_TELEGRAM_CHAT_ID` so previews go only to the requester. Do not broadcast unless you intentionally set `ECHO_DUB_TELEGRAM_BROADCAST_ALL=1` for a manual shell run.
+
+---
+
+## Deploying helpers on the VPS
+
+```bash
+sudo install -m 0755 scripts/vps-music/music-orpheus-dl /usr/local/bin/music-orpheus-dl
+sudo install -m 0755 scripts/vps-music/orpheus-search-json /usr/local/bin/orpheus-search-json
+sudo install -m 0755 scripts/vps-music/music-telegram-post-download /usr/local/bin/music-telegram-post-download
+sudo install -m 0755 scripts/vps-music/music-spek-spectrogram /usr/local/bin/music-spek-spectrogram
+sudo install -m 0755 scripts/vps-music/music-run-download /usr/local/bin/music-run-download
+sudo install -m 0755 scripts/vps-music/music-convert-flac-aiff /usr/local/bin/music-convert-flac-aiff
+sudo install -m 0755 scripts/vps-music/qobuz-search-json /usr/local/bin/qobuz-search-json
+# One-time: bash scripts/vps-music/install-spek-cli.sh
+```
+
+Self-hosted Actions deploy (Path B) installs the current set when you push `scripts/echodubbot_bot.py` or listed helpers — see [docs/DEPLOY_SELF_HOSTED_RUNNER.md](docs/DEPLOY_SELF_HOSTED_RUNNER.md). Prefer Path B if you want to avoid GitHub-hosted runner minutes.
+
+SSH-based deploy workflow: `.github/workflows/deploy-echodubbot.yml` (use **one** path only to avoid double deploys).
+
+---
+
+## Deploying the bot service
+
+```bash
+sudo mkdir -p /root/bots/echodubbot
+sudo install -m 0644 scripts/echodubbot_bot.py /root/bots/echodubbot/bot.py
+# Create .env on the server only — never from a committed file
+```
+
+Example systemd unit:
+
+```ini
+[Unit]
+Description=EchoDub Telegram bot
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/root/bots/echodubbot/.env
+WorkingDirectory=/root/bots/echodubbot
+ExecStart=/usr/bin/python3 /root/bots/echodubbot/bot.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now echodubbot
+```
+
+Managers: `/selftest` for a quick PATH / Orpheus helper check.
+
+---
+
+## Watchdog bot (optional)
+
+Separate BotFather bot that watches `echodubbot.service`. See older notes in git history / `scripts/echodubbot_watchdog.py`. Use placeholders only in its `.env` (`WATCHDOG_ALLOWED_CHAT_IDS=<YOUR_TELEGRAM_USER_ID>`).
+
+---
+
+## Local clone (dev)
+
+```bash
+git clone https://github.com/dembow-ai/EchoDubBot.git
+cd EchoDubBot
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python3 -m unittest discover -s tests -q
+```
+
+---
+
+## License
+
+Add a `LICENSE` file if you publish under specific terms; this README does not impose one.
+
+Respect Telegram ToS and streaming-service terms in your jurisdiction.

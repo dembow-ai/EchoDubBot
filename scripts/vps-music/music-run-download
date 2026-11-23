@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Install on VPS: sudo cp music-run-download /usr/local/bin/music-run-download && sudo chmod +x /usr/local/bin/music-run-download
+set -euo pipefail
+MUSIC_HOME="/srv/music"
+PROVIDER="${1:-}"
+TITLE="${2:-}"
+URL="${3:-}"
+LOG_PATH="${4:-}"
+[[ -n "$PROVIDER" && -n "$URL" && -n "$LOG_PATH" ]] || exit 2
+mkdir -p "$(dirname "$LOG_PATH")"
+exec >"$LOG_PATH" 2>&1
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] starting provider=$PROVIDER title=$TITLE url=$URL"
+
+MARKER=$(mktemp /tmp/music-dl-marker.XXXXXX)
+touch "$MARKER"
+cleanup() { rm -f "$MARKER"; }
+trap cleanup EXIT
+
+set +e
+if [[ "$PROVIDER" == "qobuz" ]]; then
+  /usr/local/bin/qobuz-dl -d "$MUSIC_HOME/qobuz" dl "$URL"
+  DL_RC=$?
+elif [[ "$PROVIDER" == "tidal" ]]; then
+  mkdir -p "$MUSIC_HOME/tidal"
+  ( cd "$MUSIC_HOME/tidal" && node /root/apps/tidalwave/src/index.js --url "$URL" )
+  DL_RC=$?
+else
+  echo "unknown provider: $PROVIDER"
+  exit 2
+fi
+set -e
+
+if [[ "$DL_RC" -ne 0 ]]; then
+  exit "$DL_RC"
+fi
+
+# When echodubbot sets ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE=1 (AIFF + Preview + Del FLAC all on),
+# skip the early Telegram pass (FLAC), run conversion + optional FLAC removal, then telegram (AIFF).
+defer_preview=0
+if [[ "${ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE:-0}" == "1" ]]; then
+  defer_preview=1
+fi
+
+if [[ "$defer_preview" -eq 0 ]] && [[ -x /usr/local/bin/music-telegram-post-download ]]; then
+  set +e
+  /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
+  set -e
+fi
+
+if [[ "${MUSIC_CONVERT_AIFF:-1}" == "1" ]] && [[ -x /usr/local/bin/music-convert-flac-aiff ]]; then
+  set +e
+  /usr/local/bin/music-convert-flac-aiff "$PROVIDER" "$MUSIC_HOME" "$MARKER"
+  CV_RC=$?
+  set -e
+  if [[ "$CV_RC" -ne 0 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] WARNING: FLAC->AIFF conversion reported errors (download still succeeded)"
+  fi
+fi
+
+if [[ "$defer_preview" -eq 1 ]] && [[ -x /usr/local/bin/music-telegram-post-download ]]; then
+  set +e
+  /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
+  set -e
+fi
+
+exit 0

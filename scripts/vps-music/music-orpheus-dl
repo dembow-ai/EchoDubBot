@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Parallel download path for EchoDubBot /dl — Orpheus CLI → FLAC under /srv/music/orpheus.
+# Does NOT go through music-fetch / qobuz-dl / tidalwave.
+#
+# Install:
+#   sudo install -m 0755 scripts/vps-music/music-orpheus-dl /usr/local/bin/music-orpheus-dl
+#
+# Usage:
+#   music-orpheus-dl [optional-title] <url>
+#
+# Env:
+#   ORPHEUS_HOME          default /root/apps/orpheusdl
+#   ECHO_DUB_TELEGRAM_CHAT_ID  set by echodubbot to scope Telegram preview
+#   MUSIC_CONVERT_AIFF    forced to 0 for this path (FLAC-only)
+set -euo pipefail
+
+ORPHEUS_HOME="${ORPHEUS_HOME:-/root/apps/orpheusdl}"
+MUSIC_HOME="/srv/music"
+OUT_DIR="$MUSIC_HOME/orpheus"
+PROVIDER="orpheus"
+
+TITLE="${1:-}"
+URL="${2:-}"
+if [[ -z "$URL" && -n "$TITLE" ]]; then
+  if [[ "$TITLE" =~ ^https?:// ]]; then
+    URL="$TITLE"
+    TITLE=""
+  fi
+fi
+if [[ -z "$URL" ]]; then
+  echo "Usage: music-orpheus-dl [optional-title] <https://tidal|deezer|spotify|qobuz URL>" >&2
+  exit 1
+fi
+
+LOWER_URL="$(printf "%s" "$URL" | tr "[:upper:]" "[:lower:]")"
+case "$LOWER_URL" in
+  *tidal.com*|*deezer.com*|*spotify.com*|*open.spotify.com*|*qobuz.com*) ;;
+  *)
+    echo "Unsupported URL for Orpheus /dl. Expected tidal.com, deezer.com, spotify.com, or qobuz.com" >&2
+    exit 2
+    ;;
+esac
+
+if [[ ! -x "$ORPHEUS_HOME/orpheus.sh" ]]; then
+  echo "Orpheus not found at $ORPHEUS_HOME/orpheus.sh" >&2
+  exit 3
+fi
+
+mkdir -p "$OUT_DIR" "$MUSIC_HOME/logs"
+
+TS="$(date +%Y%m%d-%H%M%S)"
+SAFE_TITLE="${TITLE:-orpheus-job}"
+SAFE_TITLE="$(printf "%s" "$SAFE_TITLE" | tr -cs "A-Za-z0-9._-" "-" | sed "s/^-*//; s/-*$//")"
+LOG="/srv/music/logs/${TS}_${SAFE_TITLE}.log"
+
+/usr/local/bin/music-event-log queued "$PROVIDER" "$TITLE" "$URL" "$LOG" ""
+
+# Export chat-scoped preview env into the background job; never convert to AIFF on this path.
+export MUSIC_CONVERT_AIFF=0
+export ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE=0
+# Ensure Orpheus writes into our staging tree (also set in settings.json).
+export ORPHEUS_HOME
+
+nohup /bin/bash -c '
+  set -euo pipefail
+  PROVIDER="$1"
+  TITLE="$2"
+  URL="$3"
+  LOG="$4"
+  ORPHEUS_HOME="$5"
+  MUSIC_HOME="$6"
+  OUT_DIR="$7"
+
+  exec >>"$LOG" 2>&1
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl start title=$TITLE url=$URL"
+
+  MARKER=$(mktemp /tmp/music-orpheus-marker.XXXXXX)
+  touch "$MARKER"
+  cleanup() { rm -f "$MARKER"; }
+  trap cleanup EXIT
+
+  mkdir -p "$OUT_DIR"
+  set +e
+  # -o overrides download_path; quality comes from settings.json (hifi → FLAC).
+  ( cd "$ORPHEUS_HOME" && ./orpheus.sh -o "$OUT_DIR" "$URL" )
+  RC=$?
+  set -e
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl finished rc=$RC"
+
+  if [[ "$RC" -eq 0 ]] && [[ -x /usr/local/bin/music-telegram-post-download ]]; then
+    set +e
+    /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
+    PREVIEW_RC=$?
+    set -e
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview rc=$PREVIEW_RC"
+  elif [[ "$RC" -eq 0 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview skipped (helper missing)"
+  fi
+
+  if [[ "$RC" -eq 0 ]]; then
+    /usr/local/bin/music-event-log completed "$PROVIDER" "$TITLE" "$URL" "$LOG" "$RC"
+    MSG="Orpheus download finished (FLAC). title=${TITLE:-$URL}"
+  else
+    /usr/local/bin/music-event-log failed "$PROVIDER" "$TITLE" "$URL" "$LOG" "$RC"
+    MSG="[failed] orpheus: ${TITLE:-$URL}\nrc=$RC\nlog=$LOG"
+  fi
+
+  # Prefer requester-scoped notify when ECHO_DUB_TELEGRAM_CHAT_ID is set.
+  if [[ -n "${ECHO_DUB_TELEGRAM_CHAT_ID:-}" ]] && [[ -f /root/bots/echodubbot/.env ]]; then
+    # shellcheck source=/dev/null
+    source /root/bots/echodubbot/.env
+    TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+    if [[ -n "$TOKEN" ]]; then
+      curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+        -d "chat_id=${ECHO_DUB_TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text=${MSG}" >/dev/null || true
+    fi
+  elif [[ -x /usr/local/bin/music-notify-send ]]; then
+    /usr/local/bin/music-notify-send "$MSG" || true
+  fi
+  exit "$RC"
+' _ "$PROVIDER" "$TITLE" "$URL" "$LOG" "$ORPHEUS_HOME" "$MUSIC_HOME" "$OUT_DIR" >/dev/null 2>&1 &
+
+PID=$!
+echo "queued pid=$PID"
+echo "log=$LOG"
+echo "provider=$PROVIDER"
+echo "out=$OUT_DIR"

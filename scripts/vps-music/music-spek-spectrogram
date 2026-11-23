@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Generate a spectrogram PNG for one audio file (SwagRGB/spek-cli, ffmpeg fallback).
+#
+# Install:
+#   sudo install -m 0755 scripts/vps-music/music-spek-spectrogram /usr/local/bin/music-spek-spectrogram
+#   # one-time binary (ARM64 OK): scripts/vps-music/install-spek-cli.sh
+#
+# Usage:
+#   music-spek-spectrogram <audio-file> [output.png]
+# Prints the PNG path on stdout on success.
+#
+# Env:
+#   ECHO_DUB_SPEK_WIDTH    default 1600
+#   ECHO_DUB_SPEK_HEIGHT   default 800
+#   ECHO_DUB_SPEK_PALETTE  default audacity
+#   ECHO_DUB_SPEK_LOG      default 1 (0 = linear scale)
+#   ECHO_DUB_SPEK_ROLLOFF  default 1 (0 = no rolloff line)
+#   ECHO_DUB_SPEK_BIN      default spek-cli (PATH or absolute)
+set -euo pipefail
+
+AUDIO="${1:-}"
+OUT="${2:-}"
+[[ -n "$AUDIO" && -f "$AUDIO" ]] || {
+  echo "Usage: music-spek-spectrogram <audio-file> [output.png]" >&2
+  exit 2
+}
+
+W="${ECHO_DUB_SPEK_WIDTH:-1600}"
+H="${ECHO_DUB_SPEK_HEIGHT:-800}"
+PALETTE="${ECHO_DUB_SPEK_PALETTE:-audacity}"
+SPEK_BIN="${ECHO_DUB_SPEK_BIN:-spek-cli}"
+SPEK_LOG=1
+case "${ECHO_DUB_SPEK_LOG:-1}" in
+  0|false|False|FALSE|no|No|NO|off|Off|OFF) SPEK_LOG=0 ;;
+esac
+SPEK_ROLLOFF=1
+case "${ECHO_DUB_SPEK_ROLLOFF:-1}" in
+  0|false|False|FALSE|no|No|NO|off|Off|OFF) SPEK_ROLLOFF=0 ;;
+esac
+
+if [[ -z "$OUT" ]]; then
+  OUT="$(mktemp "/tmp/spek.XXXXXX.png")"
+fi
+
+mkdir -p "$(dirname "$OUT")"
+
+# Prefer spek-cli (symphonia decode; no GTK/ffmpeg required for primary path).
+if command -v "$SPEK_BIN" >/dev/null 2>&1 || [[ -x "$SPEK_BIN" ]]; then
+  spek_args=(-q -w "$W" -H "$H" -p "$PALETTE")
+  if [[ "$SPEK_LOG" -eq 1 ]]; then
+    spek_args+=(--log)
+  else
+    spek_args+=(--no-log)
+  fi
+  if [[ "$SPEK_ROLLOFF" -eq 1 ]]; then
+    spek_args+=(--rolloff)
+  else
+    spek_args+=(--no-rolloff)
+  fi
+  spek_args+=(-s "$OUT" "$AUDIO")
+  if "$SPEK_BIN" "${spek_args[@]}" 2>/dev/null; then
+    if [[ -f "$OUT" && -s "$OUT" ]]; then
+      printf "%s\n" "$OUT"
+      exit 0
+    fi
+  fi
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] spek: spek-cli failed for $AUDIO; trying ffmpeg fallback" >&2
+fi
+
+# Fallback: ffmpeg showspectrumpic (headless; needs ffmpeg on PATH).
+# Palette/rolloff not supported here; honor size + log/linear only.
+if command -v ffmpeg >/dev/null 2>&1; then
+  ff_scale="log"
+  [[ "$SPEK_LOG" -eq 0 ]] && ff_scale="lin"
+  if ffmpeg -hide_banner -loglevel error -y -i "$AUDIO" \
+    -lavfi "showspectrumpic=s=${W}x${H}:legend=1:scale=${ff_scale}" \
+    -frames:v 1 "$OUT" 2>/dev/null; then
+    if [[ -f "$OUT" && -s "$OUT" ]]; then
+      printf "%s\n" "$OUT"
+      exit 0
+    fi
+  fi
+fi
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] spek: could not render spectrogram for $AUDIO" >&2
+rm -f "$OUT" 2>/dev/null || true
+exit 1

@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""
+Search Qobuz catalog and emit JSON for EchoDubBot.
+
+Usage:
+  qobuz-search-json "query string" [offset] [limit] [kind]
+  kind: all|track|album|artist
+"""
+
+import configparser
+import json
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+
+CFG_CANDIDATES = (
+    "/srv/music/.config/qobuz-dl/config.ini",
+    "/root/.config/qobuz-dl/config.ini",
+)
+
+
+def load_cfg() -> tuple[str, str]:
+    parser = configparser.ConfigParser()
+    for p in CFG_CANDIDATES:
+        if os.path.isfile(p):
+            parser.read(p)
+            app_id = parser["DEFAULT"].get("app_id", "").strip()
+            token = parser["DEFAULT"].get("user_auth_token", "").strip()
+            if app_id and token:
+                return app_id, token
+    raise RuntimeError("Missing qobuz app_id/user_auth_token in config.ini")
+
+
+def search_endpoint(endpoint: str, query: str, offset: int, limit: int) -> dict:
+    app_id, token = load_cfg()
+    base = f"https://www.qobuz.com/api.json/0.2/{endpoint}/search"
+    params = {"query": query, "offset": offset, "limit": limit, "app_id": app_id}
+    url = f"{base}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "X-User-Auth-Token": token,
+            "User-Agent": "EchoDubBot/1.0",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (s or "").lower())).strip()
+
+
+def split_query(query: str) -> tuple[str, str]:
+    q = query.strip()
+    if " - " in q:
+        a, t = q.split(" - ", 1)
+        return a.strip(), t.strip()
+    if "-" in q:
+        a, t = q.split("-", 1)
+        return a.strip(), t.strip()
+    return "", q
+
+
+def query_variants(query: str) -> list[str]:
+    artist, title = split_query(query)
+    out: list[str] = []
+    base = query.strip()
+    if base:
+        out.append(base)
+    if artist and title:
+        out.append(f"{artist} {title}")
+        out.append(title)
+        out.append(artist)
+    else:
+        tokens = [t for t in re.split(r"\s+", base) if t]
+        if len(tokens) >= 2:
+            out.append(" ".join(tokens[:2]))
+    # preserve order, dedupe case-insensitively
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for q in out:
+        k = q.lower().strip()
+        if k and k not in seen:
+            seen.add(k)
+            deduped.append(q)
+    return deduped
+
+
+NOISE_HINTS = (
+    "karaoke",
+    "instrumental",
+    "tribute",
+    "originally performed",
+    "cover",
+    "piano version",
+    "acoustic version",
+    "remake",
+)
+
+
+def score_item(kind: str, item: dict, query: str, artist_hint: str, title_hint: str) -> int:
+    title = (item.get("title") or item.get("name") or "").strip()
+    version = (item.get("version") or "").strip()
+    if version and kind == "track":
+        title = f"{title} ({version})"
+    if kind == "track":
+        artist = (item.get("performer", {}) or {}).get("name", "").strip()
+        album = (item.get("album", {}) or {}).get("title", "").strip()
+    elif kind == "album":
+        artist = (item.get("artist", {}) or {}).get("name", "").strip()
+        album = title
+    else:
+        artist = title
+        album = ""
+
+    t_norm = norm(title)
+    a_norm = norm(artist)
+    al_norm = norm(album)
+    q_norm = norm(query)
+    artist_norm = norm(artist_hint)
+    title_norm = norm(title_hint)
+
+    haystack = " ".join(x for x in (t_norm, a_norm, al_norm) if x)
+    score = 0
+
+    if q_norm and q_norm in haystack:
+        score += 120
+
+    if artist_norm:
+        if artist_norm == a_norm:
+            score += 220
+        elif artist_norm in a_norm:
+            score += 130
+
+    if title_norm:
+        if title_norm == t_norm:
+            score += 260
+        elif title_norm in t_norm:
+            score += 170
+
+    q_tokens = [tok for tok in q_norm.split(" ") if len(tok) >= 2]
+    if q_tokens:
+        matched = sum(1 for tok in q_tokens if tok in haystack)
+        score += matched * 15
+        if matched == len(q_tokens):
+            score += 45
+
+    noise_penalty = 0
+    for hint in NOISE_HINTS:
+        if hint in t_norm or hint in a_norm or hint in al_norm:
+            noise_penalty += 120
+    score -= noise_penalty
+    if kind == "track":
+        score += 30
+    elif kind == "album":
+        score += 20
+    else:
+        score += 10
+    return score
+
+
+def is_noisy(track: dict) -> bool:
+    blob = norm(
+        " ".join(
+            [
+                track.get("title", ""),
+                track.get("artist", ""),
+                track.get("album", ""),
+            ]
+        )
+    )
+    return any(h in blob for h in NOISE_HINTS)
+
+
+def artist_match(track: dict, artist_hint: str) -> bool:
+    if not artist_hint.strip():
+        return False
+    artist_norm = norm(track.get("artist", ""))
+    hint_tokens = [t for t in norm(artist_hint).split(" ") if len(t) >= 2]
+    artist_tokens = [t for t in artist_norm.split(" ") if len(t) >= 2]
+    if not hint_tokens:
+        return False
+    if len(hint_tokens) == 1:
+        # For one-word artists (e.g. "Adele"), avoid loose substring matches like "Adele Sauros".
+        return artist_norm == hint_tokens[0]
+    if not artist_tokens:
+        return False
+    return all(tok in artist_tokens for tok in hint_tokens)
+
+
+def title_match(track: dict, title_hint: str) -> bool:
+    if not title_hint.strip():
+        return False
+    title_norm = norm(track.get("title", ""))
+    hint_tokens = [t for t in norm(title_hint).split(" ") if len(t) >= 2]
+    if not hint_tokens:
+        return False
+    return all(tok in title_norm for tok in hint_tokens)
+
+
+def to_result(kind: str, item: dict) -> dict:
+    title = (item.get("title") or item.get("name") or "").strip()
+    version = (item.get("version") or "").strip()
+    if version and kind == "track":
+        title = f"{title} ({version})"
+
+    if kind == "track":
+        artist = (item.get("performer", {}) or {}).get("name", "").strip()
+        album = (item.get("album", {}) or {}).get("title", "").strip()
+        item_id = item.get("id")
+        url = (item.get("url") or "").strip()
+        if not url and item_id:
+            url = f"https://www.qobuz.com/us-en/track/-/{item_id}"
+    elif kind == "album":
+        artist = (item.get("artist", {}) or {}).get("name", "").strip()
+        album = title
+        item_id = item.get("id")
+        url = (item.get("url") or "").strip()
+        if not url and item_id:
+            url = f"https://www.qobuz.com/us-en/album/-/{item_id}"
+    else:  # artist
+        artist = title
+        album = ""
+        item_id = item.get("id")
+        url = (item.get("url") or "").strip()
+        if not url and item_id:
+            url = f"https://www.qobuz.com/us-en/interpreter/-/{item_id}"
+
+    if url and url.startswith("/"):
+        url = f"https://www.qobuz.com{url}"
+
+    track_count = None
+    if kind == "track":
+        track_count = 1
+    elif kind == "album":
+        raw_cnt = item.get("tracks_count")
+        if raw_cnt is None:
+            raw_cnt = item.get("nb_tracks")
+        try:
+            n = int(raw_cnt) if raw_cnt is not None else 0
+            track_count = n if n > 0 else None
+        except (TypeError, ValueError):
+            track_count = None
+
+    row = {
+        "id": str(item_id or ""),
+        "kind": kind,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "url": url,
+    }
+    if track_count is not None:
+        row["track_count"] = track_count
+    return row
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or not sys.argv[1].strip():
+        print(json.dumps({"error": "usage: qobuz-search-json <query> [offset] [limit]"}))
+        return 2
+    query = sys.argv[1].strip()
+    try:
+        offset = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+        limit = int(sys.argv[3]) if len(sys.argv) > 3 else 5
+    except ValueError:
+        print(json.dumps({"error": "offset and limit must be integers"}))
+        return 2
+
+    offset = max(0, offset)
+    limit = min(max(1, limit), 10)
+    kind_filter = (sys.argv[4].strip().lower() if len(sys.argv) > 4 else "all")
+    if kind_filter not in {"all", "track", "album", "artist"}:
+        print(json.dumps({"error": "kind must be one of: all, track, album, artist"}))
+        return 2
+
+    try:
+        fetch_limit = min(75, max(30, offset + limit + 20))
+        variants = query_variants(query)
+        combined_items: list[tuple[str, dict]] = []
+        seen_ids: set[str] = set()
+        total = 0
+        kinds = ("track", "album", "artist")
+        if kind_filter != "all":
+            kinds = (kind_filter,)
+        for qv in variants:
+            for kind in kinds:
+                payload = search_endpoint(kind, qv, 0, fetch_limit)
+                bucket = f"{kind}s"
+                items = payload.get(bucket, {}).get("items", []) if isinstance(payload, dict) else []
+                if isinstance(payload, dict):
+                    total = max(total, int(payload.get(bucket, {}).get("total", len(items))))
+                for item in items:
+                    item_id = str(item.get("id") or "")
+                    key = f"{kind}:{item_id}" if item_id else f"{kind}:{norm(str(item))[:64]}"
+                    if key in seen_ids:
+                        continue
+                    seen_ids.add(key)
+                    combined_items.append((kind, item))
+        tracks = []
+        artist_hint, title_hint = split_query(query)
+        scored: list[tuple[int, dict]] = []
+        for kind, item in combined_items:
+            out = to_result(kind, item)
+            scored.append((score_item(kind, item, query, artist_hint, title_hint), out))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        ranked = [row for _, row in scored]
+        clean = [t for t in ranked if not is_noisy(t)]
+        # Prefer original/non-karaoke results when possible.
+        ranked = clean if clean else ranked
+        # If user included an artist hint, prioritize results that match that artist.
+        if artist_hint.strip():
+            matched = [t for t in ranked if artist_match(t, artist_hint)]
+            unmatched = [t for t in ranked if not artist_match(t, artist_hint)]
+            if matched:
+                ranked = matched + unmatched
+        for t in ranked:
+            t["artist_match"] = artist_match(t, artist_hint)
+            t["title_match"] = title_match(t, title_hint)
+            t["noisy"] = is_noisy(t)
+        total = max(total, len(ranked))
+        tracks = ranked[offset : offset + limit]
+        print(
+            json.dumps(
+                {
+                    "query": query,
+                    "offset": offset,
+                    "limit": limit,
+                    "kind": kind_filter,
+                    "total": total,
+                    "tracks": tracks,
+                    "results": tracks,
+                }
+            )
+        )
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
