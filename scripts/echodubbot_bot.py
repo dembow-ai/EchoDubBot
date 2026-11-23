@@ -88,6 +88,10 @@ ACCESS_DOC_FILE = os.getenv(
 ).strip()
 BOT_ENV_FILE = os.getenv("ECHO_DUB_DOTENV_PATH", "/root/bots/echodubbot/.env").strip()
 SEARCH_PAGE_SIZE = 5
+DL_MEDIA_DIR = os.getenv(
+    "ECHO_DUB_MEDIA_MANIFEST_DIR", "/root/bots/echodubbot/dl_media"
+).strip()
+DL_MEDIA_CALLBACK_RE = re.compile(r"^dlm:([0-9a-f]{12}):([ms])$")
 MAX_CONCURRENT_DOWNLOADS_PER_USER = int(
     os.getenv("ECHO_DUB_MAX_CONCURRENT_PER_USER", "0") or "0"
 )
@@ -1544,6 +1548,8 @@ async def _queue_download_job(
     title: str,
     url: str,
     download_command: str,
+    *,
+    status_message=None,
 ) -> int:
     ok_quota, quota_msg = await check_download_quotas(update)
     if not ok_quota:
@@ -1552,58 +1558,108 @@ async def _queue_download_job(
             await target.reply_text(quota_msg)
         return 1
 
+    label = title or "link"
+    target = (
+        update.callback_query.message if update.callback_query else update.message
+    )
+    status = status_message
+    if status is None and target:
+        status = await target.reply_text(f"⏳ Queued · {label}")
+    elif status is not None:
+        try:
+            await status.edit_text(f"⏳ Queued · {label}")
+        except Exception:
+            pass
+
     args = [download_command]
     if title:
         args.extend([title, url])
     else:
         args.append(url)
 
+    job_env = subprocess_env_for_orpheus_dl(
+        requester_chat_id=requester_chat_id_for_env(update),
+    )
+    if status is not None:
+        job_env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+    if update.effective_user:
+        job_env["ECHO_DUB_REQUESTER_USER_ID"] = str(update.effective_user.id)
+
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=subprocess_env_for_orpheus_dl(
-            requester_chat_id=requester_chat_id_for_env(update),
-        ),
+        env=job_env,
     )
     stdout, stderr = await proc.communicate()
-    out = (stdout.decode("utf-8", errors="replace") + stderr.decode("utf-8", errors="replace")).strip()
+    out = (
+        stdout.decode("utf-8", errors="replace")
+        + stderr.decode("utf-8", errors="replace")
+    ).strip()
     if proc.returncode == 0:
-        reply = f"✅ Queued{f' · {title}' if title else ''}"
-    else:
-        reply = f"❌ Queue failed (exit {proc.returncode})"
-        if out:
-            # Keep failures short in chat; full detail is in the job log.
-            reply += f"\n{(out[:280] + '…') if len(out) > 280 else out}"
-    target = update.callback_query.message if update.callback_query else update.message
-    if target:
-        kb = build_after_queue_keyboard() if proc.returncode == 0 else None
-        await target.reply_text(reply, reply_markup=kb)
-        if proc.returncode == 0:
+        if status is None:
             uid = str(update.effective_user.id) if update.effective_user else ""
             if uid:
                 record_quota_queue_start(uid)
-            # Don't auto-spam full queue UI after every /dl — user can tap Queue.
+        else:
+            uid = str(update.effective_user.id) if update.effective_user else ""
+            if uid:
+                record_quota_queue_start(uid)
+        return 0
+
+    reply = "❌ Queue failed"
+    if out:
+        reply += f"\n{(out[:280] + '…') if len(out) > 280 else out}"
+    if status is not None:
+        try:
+            await status.edit_text(reply)
+        except Exception:
+            if target:
+                await target.reply_text(reply)
+    elif target:
+        await target.reply_text(reply)
     return proc.returncode
 
 
 async def queue_orpheus_dl(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    title: str,
+    url: str,
+    *,
+    status_message=None,
 ) -> int:
     return await _queue_download_job(
-        update, context, title, url, "music-orpheus-dl"
+        update,
+        context,
+        title,
+        url,
+        "music-orpheus-dl",
+        status_message=status_message,
     )
 
 
 async def queue_lossless_dl(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    title: str,
+    url: str,
+    *,
+    status_message=None,
 ) -> int:
     command = (
         "music-streamrip-dl"
         if streamrip_manager.ready_for_url(url)
         else "music-orpheus-dl"
     )
-    return await _queue_download_job(update, context, title, url, command)
+    return await _queue_download_job(
+        update,
+        context,
+        title,
+        url,
+        command,
+        status_message=status_message,
+    )
 
 
 def build_unavailable_reply(known: str, links: list[dict], detail: str = "") -> str:
@@ -1653,7 +1709,11 @@ async def queue_spotify_dl(
                 service = (winner.get("service") or "Tidal").capitalize()
                 await note.edit_text(f"Spotify → {service} · {known}")
                 return await queue_lossless_dl(
-                    update, context, title=known, url=str(winner["url"])
+                    update,
+                    context,
+                    title=known,
+                    url=str(winner["url"]),
+                    status_message=note,
                 )
         links = await asyncio.to_thread(
             track_resolver.purchase_links, measure_artist, measure_title
@@ -1664,7 +1724,11 @@ async def queue_spotify_dl(
 
     await note.edit_text(f"Spotify → {source.capitalize()} · {label}")
     return await queue_lossless_dl(
-        update, context, title=label or title, url=download_url
+        update,
+        context,
+        title=label or title,
+        url=download_url,
+        status_message=note,
     )
 
 
@@ -3579,6 +3643,110 @@ async def selftest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(await build_selftest_report())
 
 
+def load_download_media_manifest(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(DL_MEDIA_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+async def _delete_message_later(message, seconds: int = 60) -> None:
+    await asyncio.sleep(seconds)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def on_download_media_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = DL_MEDIA_CALLBACK_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    token, action = match.groups()
+    manifest = load_download_media_manifest(token)
+    if not manifest:
+        await q.answer("This download has expired.", show_alert=True)
+        return
+    requester = str(manifest.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This download belongs to someone else.", show_alert=True)
+        return
+
+    if action == "m":
+        meta = str(manifest.get("meta") or "").strip()
+        original = str(manifest.get("caption") or "").strip()
+        if not meta:
+            await q.answer("Metadata is unavailable.", show_alert=True)
+            return
+        await q.answer()
+        current = (q.message.caption or "").strip() if q.message else ""
+        new_caption = original if current == meta[:1024] else meta[:1024]
+        try:
+            await q.edit_message_caption(
+                caption=new_caption,
+                reply_markup=q.message.reply_markup if q.message else None,
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                await q.answer("Could not open metadata.", show_alert=True)
+        return
+
+    audio = str(manifest.get("audio") or "")
+    base = str(manifest.get("base") or "track")
+    if not audio or not os.path.isfile(audio):
+        await q.answer("The audio file is no longer available.", show_alert=True)
+        return
+    helper = "/usr/local/bin/music-spek-spectrogram"
+    if not os.access(helper, os.X_OK):
+        await q.answer("Spectrogram helper is unavailable.", show_alert=True)
+        return
+    proc = None
+    await q.answer("Generating spectrogram…")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            helper,
+            audio,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        spek_path = stdout.decode("utf-8", errors="replace").strip().splitlines()
+        spek_path = spek_path[-1] if spek_path else ""
+    except Exception:
+        spek_path = ""
+    if proc is None or proc.returncode != 0 or not spek_path or not os.path.isfile(spek_path):
+        note = await q.message.reply_text("Could not generate the spectrogram.")
+        asyncio.create_task(_delete_message_later(note, 10))
+        return
+    try:
+        with open(spek_path, "rb") as photo:
+            sent = await q.message.reply_photo(
+                photo=photo,
+                caption=f"Spectrogram — {base}\nDisappears in 60 seconds.",
+            )
+        asyncio.create_task(_delete_message_later(sent, 60))
+    except Exception:
+        note = await q.message.reply_text("Could not send the spectrogram.")
+        asyncio.create_task(_delete_message_later(note, 10))
+    finally:
+        try:
+            os.remove(spek_path)
+        except OSError:
+            pass
+
+
 async def on_home_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not q:
@@ -4770,6 +4938,9 @@ async def main():
     )
     app.add_handler(
         CallbackQueryHandler(on_search_callback, pattern=r"^qs:(pick|nav|flt|sug|ok|cancel):")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_download_media_callback, pattern=r"^dlm:")
     )
     app.add_handler(CallbackQueryHandler(on_home_callback, pattern=r"^home:"))
     app.add_handler(CallbackQueryHandler(on_admin_panel_callback, pattern=r"^admin:"))

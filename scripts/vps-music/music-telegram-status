@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Edit or delete the Telegram status message attached to a download job.
+# Usage: music-telegram-status edit "Downloading · Artist — Title"
+#        music-telegram-status delete
+# Env: ECHO_DUB_TELEGRAM_CHAT_ID, ECHO_DUB_STATUS_MESSAGE_ID
+set -euo pipefail
+
+ACTION="${1:-}"
+CHAT_ID="$(echo "${ECHO_DUB_TELEGRAM_CHAT_ID:-}" | xargs)"
+MESSAGE_ID="$(echo "${ECHO_DUB_STATUS_MESSAGE_ID:-}" | xargs)"
+[[ -n "$CHAT_ID" && -n "$MESSAGE_ID" ]] || exit 0
+[[ -f /root/bots/echodubbot/.env ]] || exit 0
+# shellcheck source=/dev/null
+source /root/bots/echodubbot/.env
+TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+[[ -n "$TOKEN" ]] || exit 0
+
+case "$ACTION" in
+  edit)
+    TEXT="${2:-Working…}"
+    curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
+      -d "chat_id=${CHAT_ID}" \
+      -d "message_id=${MESSAGE_ID}" \
+      --data-urlencode "text=${TEXT}" >/dev/null || true
+    ;;
+  delete)
+    curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/deleteMessage" \
+      -d "chat_id=${CHAT_ID}" \
+      -d "message_id=${MESSAGE_ID}" >/dev/null || true
+    ;;
+  *)
+    echo "usage: music-telegram-status edit <text>|delete" >&2
+    exit 2
+    ;;
+esac

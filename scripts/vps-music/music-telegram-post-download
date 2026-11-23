@@ -21,7 +21,7 @@ if [[ -f "$STATE_FILE" ]]; then
 else
   [[ "${SEND_DOWNLOAD_PREVIEW:-0}" == "1" ]] && enabled=1
 fi
-[[ "$enabled" -eq 1 ]] || exit 0
+[[ "$enabled" -eq 1 ]] || exit 3
 
 strict=0
 if [[ "${ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE:-0}" == "1" ]]; then
@@ -30,7 +30,7 @@ fi
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: missing $ENV_FILE"
-  exit 0
+  exit 3
 fi
 # shellcheck source=/dev/null
 source "$ENV_FILE"
@@ -40,7 +40,7 @@ TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 IDS="${ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS:-${ALLOWED_CHAT_IDS:-}}"
 if [[ -z "$TOKEN" || -z "$IDS" ]]; then
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no TOKEN or ALLOWED_CHAT_IDS"
-  exit 0
+  exit 3
 fi
 
 # echodubbot sets ECHO_DUB_TELEGRAM_CHAT_ID to the chat that queued the job so previews (and
@@ -51,7 +51,7 @@ REQ_TRIM="$(echo "${ECHO_DUB_TELEGRAM_CHAT_ID:-}" | xargs)"
 if [[ -z "$REQ_TRIM" ]]; then
   if [[ "${ECHO_DUB_TELEGRAM_BROADCAST_ALL:-0}" != "1" ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: ECHO_DUB_TELEGRAM_CHAT_ID unset; skip (no broadcast-to-all). Queue from the bot or export ECHO_DUB_TELEGRAM_CHAT_ID, or set ECHO_DUB_TELEGRAM_BROADCAST_ALL=1 to notify every allow-list id."
-    exit 0
+    exit 3
   fi
 fi
 
@@ -68,7 +68,7 @@ if [[ -n "$REQ_TRIM" ]]; then
   done
   if [[ "$ok" -ne 1 ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: requester chat ${REQ_TRIM} not in allow-list; skip sends"
-    exit 0
+    exit 3
   fi
   IDS="$REQ_TRIM"
 fi
@@ -78,9 +78,9 @@ case "$PROVIDER" in
   tidal) ROOT="$MUSIC_HOME/tidal" ;;
   orpheus) ROOT="$MUSIC_HOME/orpheus" ;;
   streamrip) ROOT="$MUSIC_HOME/orpheus" ;;
-  *) echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: unknown provider $PROVIDER"; exit 0 ;;
+  *) echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: unknown provider $PROVIDER"; exit 3 ;;
 esac
-[[ -d "$ROOT" ]] || { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: missing $ROOT"; exit 0; }
+[[ -d "$ROOT" ]] || { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: missing $ROOT"; exit 3; }
 
 if [[ "$strict" -eq 1 ]]; then
   mapfile -t CANDS < <(
@@ -89,7 +89,7 @@ if [[ "$strict" -eq 1 ]]; then
   )
   if [[ ${#CANDS[@]} -eq 0 ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode — no new .aiff after marker (conversion may have failed or not run)"
-    exit 0
+    exit 3
   fi
 else
   mapfile -t CANDS < <(
@@ -104,7 +104,7 @@ else
   fi
   if [[ ${#CANDS[@]} -eq 0 ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: no new audio files found for this job"
-    exit 0
+    exit 3
   fi
 fi
 
@@ -129,16 +129,8 @@ if [[ "$strict" -eq 1 ]]; then
     fi
   done
   if [[ "$bad" -eq 1 ]]; then
-    WARN="EchoDub: preview skipped — strict mode check failed (AIFF missing/empty or FLAC still present)"
-    IFS="," read -r -a id_arr <<< "$IDS"
-    for id in "${id_arr[@]}"; do
-      id="$(echo "$id" | xargs)"
-      [[ -n "$id" ]] || continue
-      curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-        -d "chat_id=${id}" \
-        --data-urlencode "text=${WARN}" >/dev/null || true
-    done
-    exit 0
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: strict mode check failed"
+    exit 3
   fi
 fi
 
@@ -294,8 +286,13 @@ COVER=""
 COVER="$(pick_cover "$DIR" || true)"
 
 MAX_DOC=$((49 * 1024 * 1024))
+DL_MEDIA_DIR="${ECHO_DUB_MEDIA_MANIFEST_DIR:-/root/bots/echodubbot/dl_media}"
+mkdir -p "$DL_MEDIA_DIR"
+chmod 700 "$DL_MEDIA_DIR" 2>/dev/null || true
+# Manifest files expire after seven days.
+find "$DL_MEDIA_DIR" -type f -name '*.json' -mmin +10080 -delete 2>/dev/null || true
 
-# Retry transient Telegram limits/network errors so multi-track album previews don't stop after track 1.
+# Retry transient Telegram limits/network errors so multi-track jobs don't stop after track 1.
 tg_post_retry() {
   local attempt=0 wait_sec=3 code
   while [[ "$attempt" -lt 6 ]]; do
@@ -314,132 +311,174 @@ tg_post_retry() {
   return 1
 }
 
-# Spectrogram alongside each audio file (SwagRGB/spek-cli via music-spek-spectrogram).
-# Default ON when unset; set ECHO_DUB_SPEK=0 to disable without redeploying helpers.
-spek_enabled=1
-case "${ECHO_DUB_SPEK:-1}" in
-  0|false|False|FALSE|no|No|NO|off|Off|OFF) spek_enabled=0 ;;
-esac
+has_embedded_cover() {
+  local f="$1" streams=""
+  streams="$(ffprobe -v error -select_streams v -show_entries stream=codec_name \
+    -of csv=p=0 "$f" 2>/dev/null || true)"
+  [[ -n "$streams" ]]
+}
 
-render_spek_png() {
-  local audio="$1" out=""
-  if [[ "$spek_enabled" -ne 1 ]]; then
-    return 1
-  fi
-  if [[ -x /usr/local/bin/music-spek-spectrogram ]]; then
-    out="$(/usr/local/bin/music-spek-spectrogram "$audio" 2>/dev/null || true)"
-  elif command -v music-spek-spectrogram >/dev/null 2>&1; then
-    out="$(music-spek-spectrogram "$audio" 2>/dev/null || true)"
+# Put the artwork inside the delivered container when the downloader left it external.
+ensure_embedded_cover() {
+  local f="$1" ext tmp
+  [[ -n "$COVER" && -f "$COVER" ]] || return 0
+  has_embedded_cover "$f" && return 0
+  ext="${f##*.}"
+  tmp="${f%.*}.cover.tmp.${ext}"
+  case "${ext,,}" in
+    flac)
+      ffmpeg -y -v error -i "$f" -i "$COVER" -map 0:a -map 1:v \
+        -c:a copy -c:v mjpeg -disposition:v attached_pic \
+        -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" \
+        "$tmp" 2>/dev/null && mv -f "$tmp" "$f"
+      ;;
+    mp3|m4a|aac|ogg|opus)
+      ffmpeg -y -v error -i "$f" -i "$COVER" -map 0:a -map 1:v \
+        -c:a copy -c:v mjpeg -disposition:v attached_pic \
+        -id3v2_version 3 -metadata:s:v title="Album cover" \
+        -metadata:s:v comment="Cover (front)" "$tmp" 2>/dev/null && mv -f "$tmp" "$f"
+      ;;
+  esac
+  rm -f "$tmp" 2>/dev/null || true
+}
+
+make_thumb() {
+  [[ -n "$COVER" && -f "$COVER" ]] || return 0
+  local out
+  out="$(mktemp /tmp/echodub-thumb.XXXXXX.jpg)"
+  if ffmpeg -y -v error -i "$COVER" \
+      -vf "scale=320:320:force_original_aspect_ratio=decrease" \
+      -frames:v 1 -q:v 5 "$out" 2>/dev/null && [[ -s "$out" ]]; then
+    printf "%s" "$out"
   else
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek helper missing; skip spectrogram" >&2
-    return 1
+    rm -f "$out" 2>/dev/null || true
   fi
-  if [[ -n "$out" && -f "$out" && -s "$out" ]]; then
-    printf "%s\n" "$out"
-    return 0
-  fi
-  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek render failed for $(basename "$audio"); audio still sent" >&2
-  return 1
+}
+
+write_media_manifest() {
+  local path="$1" token="$2" audio="$3" base="$4" meta="$5" caption="$6"
+  MANIFEST_PATH="$path" MANIFEST_TOKEN="$token" AUDIO_PATH="$audio" \
+  AUDIO_BASE="$base" META_TEXT="$meta" MIN_CAPTION="$caption" \
+  REQUESTER_CHAT="${REQ_TRIM:-}" REQUESTER_USER="${ECHO_DUB_REQUESTER_USER_ID:-}" \
+  /usr/bin/python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path(os.environ["MANIFEST_PATH"])
+p.write_text(json.dumps({
+    "token": os.environ["MANIFEST_TOKEN"],
+    "audio": os.environ["AUDIO_PATH"],
+    "base": os.environ["AUDIO_BASE"],
+    "meta": os.environ["META_TEXT"],
+    "caption": os.environ["MIN_CAPTION"],
+    "chat_id": os.environ.get("REQUESTER_CHAT", ""),
+    "requester_id": os.environ.get("REQUESTER_USER", ""),
+}))
+p.chmod(0o600)
+PY
 }
 
 send_for_chat() {
-  local id="$1" file="$2" base="$3" size="$4" spek_png="${5:-}" meta_text="${6:-}"
+  local id="$1" file="$2" base="$3" size="$4" meta_text="${5:-}"
   id="$(echo "$id" | xargs)"
-  [[ -n "$id" ]] || return 0
-  if [[ -n "${SEND_COVER_ONCE:-}" ]] && [[ "$SEND_COVER_ONCE" == "1" ]] && [[ -n "$COVER" && -f "$COVER" ]]; then
-    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
-      -F "chat_id=${id}" \
-      -F "photo=@${COVER}" \
-      --form-string "caption=${CAPTION}"; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendPhoto failed chat=$id"
-    fi
-  elif [[ -n "${SEND_COVER_ONCE:-}" ]] && [[ "$SEND_COVER_ONCE" == "1" ]]; then
-    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-      -d "chat_id=${id}" \
-      --data-urlencode "text=${CAPTION}"; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendMessage failed chat=$id"
-    fi
+  [[ -n "$id" ]] || return 1
+
+  if [[ "$size" -gt "$MAX_DOC" || "$size" -le 0 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: file too large or empty chat=$id file=$base"
+    return 1
   fi
-  # Spectrogram must arrive before the audio document.
-  if [[ -n "$spek_png" && -f "$spek_png" && -s "$spek_png" ]]; then
-    local spek_caption="spectrogram — ${base}"
-    if [[ ${#spek_caption} -gt 1000 ]]; then
-      spek_caption="${spek_caption:0:997}..."
-    fi
-    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
-      -F "chat_id=${id}" \
-      -F "photo=@${spek_png}" \
-      --form-string "caption=${spek_caption}"; then
-      # Rare: oversized PNG — fall back to document send.
-      if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
-        -F "chat_id=${id}" \
-        -F "document=@${spek_png};filename=${base}.spek.png" \
-        --form-string "caption=${spek_caption}"; then
-        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: spek send failed chat=$id file=$base"
-      fi
-    fi
-  fi
-  if [[ "$size" -le "$MAX_DOC" && "$size" -gt 0 ]]; then
-    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
-      -F "chat_id=${id}" \
-      -F "document=@${file};filename=${base}" \
-      --form-string "caption=${base}"; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendDocument failed chat=$id file=$base"
-    fi
+
+  ensure_embedded_cover "$file"
+  local summary
+  summary="$(printf '%s\n' "$meta_text" | sed -n '1p')"
+  [[ -n "$summary" ]] || summary="$base"
+
+  local token manifest
+  token="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(6))')"
+  manifest="$DL_MEDIA_DIR/${token}.json"
+  write_media_manifest "$manifest" "$token" "$file" "$base" "$meta_text" "$summary"
+
+  local kb
+  kb="$(printf '{"inline_keyboard":[[{"text":"View Metadata","callback_data":"dlm:%s:m"},{"text":"View Spectrogram","callback_data":"dlm:%s:s"}]]}' "$token" "$token")"
+
+  local thumb=""
+  thumb="$(make_thumb || true)"
+
+  local endpoint="sendDocument"
+  local lower="${file,,}"
+  case "$lower" in
+    *.flac|*.mp3|*.m4a|*.aac|*.ogg|*.opus) endpoint="sendAudio" ;;
+  esac
+
+  local -a args=(
+    -F "chat_id=${id}"
+  )
+  if [[ "$endpoint" == "sendAudio" ]]; then
+    args+=(
+      -F "audio=@${file};filename=${base}"
+      -F "title=${title:-$base}"
+      -F "performer=${artist:-Unknown artist}"
+    )
   else
-    local mb=$(( (size + 512*1024) / (1024*1024) ))
-    local msg="FLAC too large for Telegram bot upload (~${mb} MB; limit ~49 MB). Still on VPS:
-${file}"
-    tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-      -d "chat_id=${id}" \
-      --data-urlencode "text=${msg}" >/dev/null || true
+    args+=(-F "document=@${file};filename=${base}")
   fi
-  # Tags + tech after spek (or after audio if spek skipped). ffprobe only; soft-fail.
-  if [[ -n "$meta_text" ]]; then
-    if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-      -d "chat_id=${id}" \
-      --data-urlencode "text=${meta_text}"; then
-      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: metadata send failed chat=$id file=$base"
+  [[ -n "$thumb" && -f "$thumb" && -s "$thumb" ]] && args+=(-F "thumbnail=@${thumb}")
+  args+=(
+    --form-string "caption=${summary}"
+    --form-string "reply_markup=${kb}"
+  )
+
+  local rc=0
+  if ! tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/${endpoint}" "${args[@]}"; then
+    if [[ "$endpoint" == "sendAudio" ]]; then
+      # Some Telegram clients reject FLAC on sendAudio; deliver as a document instead.
+      local -a doc_args=(
+        -F "chat_id=${id}"
+        -F "document=@${file};filename=${base}"
+      )
+      [[ -n "$thumb" && -f "$thumb" && -s "$thumb" ]] && doc_args+=(-F "thumbnail=@${thumb}")
+      doc_args+=(
+        --form-string "caption=${summary}"
+        --form-string "reply_markup=${kb}"
+      )
+      if tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" "${doc_args[@]}"; then
+        rc=0
+      else
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sendDocument fallback failed chat=$id file=$base"
+        rc=1
+      fi
+    else
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: ${endpoint} failed chat=$id file=$base"
+      rc=1
     fi
   fi
+  [[ -n "$thumb" ]] && rm -f "$thumb" 2>/dev/null || true
+  if [[ "$rc" -ne 0 ]]; then
+    rm -f "$manifest" 2>/dev/null || true
+  fi
+  return "$rc"
 }
 
 IFS="," read -r -a id_arr <<< "$IDS"
-SEND_COVER_ONCE="1"
-SPEK_SENT=0
-SPEK_SKIP=0
+SENT=0
 for idx in "${!CANDS[@]}"; do
   track="${CANDS[$idx]}"
   tbase=$(basename "$track")
   tsize=$(stat -c%s "$track" 2>/dev/null || echo 0)
-  spek_png=""
-  if spek_png="$(render_spek_png "$track")"; then
-    :
-  else
-    spek_png=""
-  fi
   meta_text=""
   if ! meta_text="$(format_meta_card "$track")"; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: format_meta_card failed for $tbase" >&2
     meta_text=""
   fi
   for id in "${id_arr[@]}"; do
-    send_for_chat "$id" "$track" "$tbase" "$tsize" "$spek_png" "$meta_text" || true
-  done
-  if [[ -n "$spek_png" ]]; then
-    SPEK_SENT=$((SPEK_SENT + 1))
-    rm -f "$spek_png" 2>/dev/null || true
-  else
-    if [[ "$spek_enabled" -eq 1 ]]; then
-      SPEK_SKIP=$((SPEK_SKIP + 1))
+    if send_for_chat "$id" "$track" "$tbase" "$tsize" "$meta_text"; then
+      SENT=$((SENT + 1))
     fi
-  fi
-  SEND_COVER_ONCE="0"
-  # Rate-limit Telegram sends for large jobs (e.g., full EP/album previews).
+  done
   if [[ "$idx" -lt "$(( ${#CANDS[@]} - 1 ))" ]]; then
     sleep 12
   fi
 done
 
-echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: sent preview for ${#CANDS[@]} track(s) (first=${BASE}; strict=${strict}; spek=${spek_enabled}; spek_ok=${SPEK_SENT}; spek_skip=${SPEK_SKIP})"
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: delivered ${SENT} file(s) (first=${BASE}; strict=${strict})"
+[[ "$SENT" -gt 0 ]] || exit 3
 exit 0

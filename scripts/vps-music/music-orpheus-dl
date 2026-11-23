@@ -81,12 +81,16 @@ nohup /bin/bash -c '
 
   mkdir -p "$OUT_DIR"
   set +e
+  if [[ -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" && -x /usr/local/bin/music-telegram-status ]]; then
+    /usr/local/bin/music-telegram-status edit "Downloading · ${TITLE:-track}" || true
+  fi
   # -o overrides download_path; quality comes from settings.json (hifi → FLAC).
   ( cd "$ORPHEUS_HOME" && ./orpheus.sh -o "$OUT_DIR" "$URL" )
   RC=$?
   set -e
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl finished rc=$RC"
 
+  PREVIEW_RC=3
   if [[ "$RC" -eq 0 ]] && [[ -x /usr/local/bin/music-telegram-post-download ]]; then
     set +e
     /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
@@ -99,24 +103,30 @@ nohup /bin/bash -c '
 
   if [[ "$RC" -eq 0 ]]; then
     /usr/local/bin/music-event-log completed "$PROVIDER" "$TITLE" "$URL" "$LOG" "$RC"
-    MSG="Orpheus download finished (FLAC). title=${TITLE:-$URL}"
   else
     /usr/local/bin/music-event-log failed "$PROVIDER" "$TITLE" "$URL" "$LOG" "$RC"
-    MSG="[failed] orpheus: ${TITLE:-$URL}\nrc=$RC\nlog=$LOG"
   fi
 
-  # Prefer requester-scoped notify when ECHO_DUB_TELEGRAM_CHAT_ID is set.
-  if [[ -n "${ECHO_DUB_TELEGRAM_CHAT_ID:-}" ]] && [[ -f /root/bots/echodubbot/.env ]]; then
-    # shellcheck source=/dev/null
-    source /root/bots/echodubbot/.env
-    TOKEN="${TELEGRAM_BOT_TOKEN:-}"
-    if [[ -n "$TOKEN" ]]; then
-      curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-        -d "chat_id=${ECHO_DUB_TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=${MSG}" >/dev/null || true
+  if [[ -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" && -x /usr/local/bin/music-telegram-status ]]; then
+    if [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 0 ]]; then
+      /usr/local/bin/music-telegram-status delete || true
+    elif [[ "$RC" -eq 0 ]]; then
+      /usr/local/bin/music-telegram-status edit "Downloaded · ${TITLE:-track}\nDelivery failed; file is saved on the server." || true
+    else
+      /usr/local/bin/music-telegram-status edit "❌ Could not download · ${TITLE:-track}" || true
     fi
-  elif [[ -x /usr/local/bin/music-notify-send ]]; then
-    /usr/local/bin/music-notify-send "$MSG" || true
+  elif [[ "$RC" -ne 0 ]]; then
+    # Legacy jobs without a status message get one short failure notice.
+    if [[ -n "${ECHO_DUB_TELEGRAM_CHAT_ID:-}" ]] && [[ -f /root/bots/echodubbot/.env ]]; then
+      # shellcheck source=/dev/null
+      source /root/bots/echodubbot/.env
+      TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+      if [[ -n "$TOKEN" ]]; then
+        curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+          -d "chat_id=${ECHO_DUB_TELEGRAM_CHAT_ID}" \
+          --data-urlencode "text=[failed] orpheus: ${TITLE:-$URL}" >/dev/null || true
+      fi
+    fi
   fi
   exit "$RC"
 ' _ "$PROVIDER" "$TITLE" "$URL" "$LOG" "$ORPHEUS_HOME" "$MUSIC_HOME" "$OUT_DIR" >/dev/null 2>&1 &

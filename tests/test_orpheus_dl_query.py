@@ -352,7 +352,12 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ) as queue_job:
             await self.bot.queue_lossless_dl(None, None, "Track", "https://deezer.com/track/1")
         queue_job.assert_awaited_once_with(
-            None, None, "Track", "https://deezer.com/track/1", "music-streamrip-dl"
+            None,
+            None,
+            "Track",
+            "https://deezer.com/track/1",
+            "music-streamrip-dl",
+            status_message=None,
         )
 
     def test_exact_match_prefers_streamrip_ready_deezer_over_tidal(self):

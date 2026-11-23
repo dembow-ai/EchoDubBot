@@ -448,16 +448,23 @@ class DeliveryOrderTests(unittest.TestCase):
         self.assertIn("Apple Music", text)
         self.assertIn("music.apple.com", text)
 
-    def test_spek_image_is_sent_before_audio_document(self):
+    def test_final_message_has_audio_art_and_two_buttons(self):
         script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
         send_fn = script.split("send_for_chat() {", 1)[1].split(
             'IFS="," read -r -a id_arr', 1
         )[0]
-        self.assertEqual(send_fn.count("local spek_caption"), 1)
-        self.assertLess(
-            send_fn.index('"photo=@${spek_png}"'),
-            send_fn.index('"document=@${file};filename=${base}"'),
-        )
+        self.assertNotIn("sendPhoto", send_fn)
+        self.assertLessEqual(send_fn.count("tg_post_retry -X POST"), 2)
+        self.assertIn('thumbnail=@${thumb}', send_fn)
+        self.assertIn('"View Metadata"', send_fn)
+        self.assertIn('"View Spectrogram"', send_fn)
+        self.assertEqual(send_fn.count('"text":"'), 2)
+        self.assertNotIn("sendPhoto", send_fn)
+
+    def test_status_message_is_closed_after_delivery(self):
+        script = (ROOT / "scripts/vps-music/music-orpheus-dl").read_text()
+        self.assertIn("music-telegram-status delete", script)
+        self.assertIn("music-telegram-status edit", script)
 
     def test_streamrip_provider_uses_shared_audio_output(self):
         script = (ROOT / "scripts/vps-music/music-telegram-post-download").read_text()
