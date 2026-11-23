@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Fill missing audio tags from the filename and write them before delivery.
+
+Telegram audio previews and local/croc copies read the file's embedded tags.
+Downloaders usually populate them, but skipped or hand-copied files may not.
+This is intentionally conservative: it keeps existing tags and only fills
+missing title/artist/album/track/date values from `Artist - Title.ext`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".wav"}
+
+
+def _probe(path: Path) -> dict[str, str]:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        data = json.loads(proc.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    return {
+        str(key).lower(): str(value).strip()
+        for key, value in (data.get("format", {}).get("tags") or {}).items()
+        if value is not None
+    }
+
+
+def _from_filename(path: Path) -> tuple[str, str]:
+    stem = re.sub(r"^\s*\d+\s*[.\-_)]\s*", "", path.stem).strip()
+    if " - " in stem:
+        artist, title = stem.split(" - ", 1)
+        return artist.strip(), title.strip()
+    return "", stem
+
+
+def _tags(path: Path) -> dict[str, str]:
+    current = _probe(path)
+    parsed_artist, parsed_title = _from_filename(path)
+    title = current.get("title") or parsed_title
+    artist = current.get("artist") or parsed_artist
+    album = current.get("album") or ""
+    track = current.get("track") or ""
+    date = current.get("date") or current.get("year") or ""
+    return {
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "track": track,
+        "date": date,
+    }
+
+
+def _write(path: Path, tags: dict[str, str]) -> bool:
+    suffix = path.suffix.lower()
+    if suffix not in AUDIO_EXTS:
+        return False
+    current = _probe(path)
+    changed = any(
+        (current.get(key) or "") != (value or "")
+        for key, value in tags.items()
+    )
+    if not changed:
+        return False
+
+    fd, raw_tmp = tempfile.mkstemp(prefix=".tag-", suffix=suffix, dir=str(path.parent))
+    os.close(fd)
+    tmp = Path(raw_tmp)
+    try:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+        ]
+        if suffix == ".mp3":
+            cmd += ["-id3v2_version", "3", "-write_id3v1", "1"]
+        for key in ("title", "artist", "album", "track", "date"):
+            value = tags.get(key) or ""
+            if value:
+                cmd += ["-metadata", f"{key}={value}"]
+        cmd.append(str(tmp))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+        if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 0:
+            return False
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+        os.replace(tmp, path)
+        return True
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: music-tag-fix FILE...", file=sys.stderr)
+        return 2
+    rc = 0
+    for raw in argv[1:]:
+        path = Path(raw)
+        if not path.is_file():
+            rc = 1
+            continue
+        try:
+            if _write(path, _tags(path)):
+                print(f"metadata written: {path.name}")
+        except OSError as exc:
+            print(f"metadata failed: {path.name}: {type(exc).__name__}", file=sys.stderr)
+            rc = 1
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

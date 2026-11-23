@@ -110,6 +110,7 @@ CROC_CALLBACK_RE = re.compile(r"^croc:(s|n):([0-9a-f]{12})$")
 CROC_BIN = os.getenv("ECHO_DUB_CROC_BIN", "/usr/local/bin/croc").strip()
 CROC_LOG_DIR = os.getenv("ECHO_DUB_CROC_LOG_DIR", "/srv/music/logs").strip()
 CROC_TMP_DIR = os.getenv("ECHO_DUB_CROC_TMP_DIR", "/srv/music/croc_tmp").strip()
+MUSIC_TAG_FIX_BIN = "/usr/local/bin/music-tag-fix"
 CROC_UPLOAD_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_UPLOAD_TIMEOUT", "3600"))
 TELEGRAM_DELIVERY_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_TELEGRAM_DELIVERY_TIMEOUT", "7200"))
 TELEGRAM_MAX_DOC_BYTES = 49 * 1024 * 1024
@@ -4372,6 +4373,7 @@ async def _croc_store_file(file_path: str, token: str) -> tuple[str, str, str]:
 
 async def deliver_playlist_croc(status, delivery: dict) -> None:
     files = delivery.get("files") or []
+    await asyncio.to_thread(fix_audio_metadata, files)
     token = str(delivery.get("token") or secrets.token_hex(6))
     title = str(delivery.get("title") or "EchoDub playlist")
     total = sum(os.path.getsize(path) for path in files if os.path.isfile(path))
@@ -4616,6 +4618,25 @@ def save_croc_offer(payload: dict) -> None:
         pass
 
 
+def fix_audio_metadata(paths: list[str]) -> None:
+    """Write missing embedded tags before a file goes to Telegram or croc."""
+    if not os.access(MUSIC_TAG_FIX_BIN, os.X_OK):
+        return
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            subprocess.run(
+                [MUSIC_TAG_FIX_BIN, path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=180,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def _croc_file_allowed(path: str) -> bool:
     try:
         real = os.path.realpath(path)
@@ -4681,6 +4702,7 @@ async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("croc is not installed on the server.", show_alert=True)
         return
 
+    await asyncio.to_thread(fix_audio_metadata, [file_path])
     offer["status"] = "uploading"
     save_croc_offer(offer)
     await q.answer("Encrypting and uploading…")

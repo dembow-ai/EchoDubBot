@@ -202,6 +202,11 @@ meta() {
   ffprobe -v error -show_entries "format_tags=${key}" -of default=noprint_wrappers=1:nokey=1 "$f" 2>/dev/null | head -1 | tr -d "\r" || true
 }
 
+fix_audio_metadata() {
+  [[ -x /usr/local/bin/music-tag-fix ]] || return 0
+  /usr/local/bin/music-tag-fix "$1" >/dev/null 2>&1 || true
+}
+
 # Compact track card for Telegram (tags + stream tech). Uses ffprobe only - already on PATH.
 format_meta_card() {
   local f="$1"
@@ -394,6 +399,51 @@ ensure_embedded_cover() {
   rm -f "$tmp" 2>/dev/null || true
 }
 
+write_audio_metadata() {
+  local f="$1" base="$2" ext="${1##*.}" tmp=""
+  local artist="" title="" album="" track="" clean=""
+  artist="$(meta "$f" artist)"
+  title="$(meta "$f" title)"
+  album="$(meta "$f" album)"
+  track="$(meta "$f" track)"
+  [[ -z "$artist" ]] && artist="$(meta "$f" ARTIST)"
+  [[ -z "$title" ]] && title="$(meta "$f" TITLE)"
+  [[ -z "$album" ]] && album="$(meta "$f" ALBUM)"
+  [[ -z "$track" ]] && track="$(meta "$f" TRACK)"
+  clean="${base%.*}"
+  if [[ "$clean" =~ ^[0-9]+[.][[:space:]]+(.*)$ ]]; then
+    [[ -z "$track" ]] && track="${clean%%.*}"
+    clean="${BASH_REMATCH[1]}"
+  fi
+  if [[ -z "$artist" || -z "$title" ]]; then
+    if [[ "$clean" == *" - "* ]]; then
+      [[ -z "$artist" ]] && artist="${clean%% - *}"
+      [[ -z "$title" ]] && title="${clean#* - }"
+    fi
+  fi
+  [[ -n "$artist" && -n "$title" ]] || return 0
+  # Already tagged and covered: don't rewrite every delivery.
+  if [[ -n "$(meta "$f" artist)" && -n "$(meta "$f" title)" ]]; then
+    return 0
+  fi
+  case "${ext,,}" in
+    flac|mp3|m4a|aac|ogg|opus) ;;
+    *) return 0 ;;
+  esac
+  tmp="${f%.*}.tags.tmp.${ext}"
+  local -a args=(-y -v error -i "$f" -map 0 -c copy)
+  args+=(-metadata "title=$title" -metadata "artist=$artist")
+  [[ -n "$album" ]] && args+=(-metadata "album=$album")
+  [[ -n "$track" ]] && args+=(-metadata "track=$track")
+  # MP3 carries ID3; FLAC uses Vorbis comments and must not get an ID3 chunk.
+  [[ "${ext,,}" == "mp3" ]] && args+=(-id3v2_version 3 -write_id3v1 1)
+  if ffmpeg "${args[@]}" "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+    mv -f "$tmp" "$f"
+  else
+    rm -f "$tmp" 2>/dev/null || true
+  fi
+}
+
 make_thumb_for_file() {
   local f="$1" out src=""
   out="$(mktemp /tmp/echodub-thumb.XXXXXX.jpg)"
@@ -446,6 +496,10 @@ offer_croc() {
   local -a files=("$@")
   local count=${#files[@]}
   [[ "$count" -gt 0 ]] || return 1
+  local f
+  for f in "${files[@]}"; do
+    [[ -f "$f" ]] && fix_audio_metadata "$f"
+  done
   local dir="/root/bots/echodubbot/croc_offers"
   local zip_dir="/srv/music/croc_tmp"
   local token total mb base send_path temp_zip=0
@@ -625,6 +679,7 @@ send_for_chat() {
   fi
 
   ensure_embedded_cover "$file"
+  write_audio_metadata "$file" "$base"
   local summary
   summary="$(printf '%s\n' "$meta_text" | sed -n '1p')"
   [[ -n "$summary" ]] || summary="$base"
