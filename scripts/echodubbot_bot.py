@@ -4325,6 +4325,31 @@ async def on_playlist_delivery_callback(update: Update, context: ContextTypes.DE
         await deliver_playlist_telegram(q.message, delivery)
 
 
+def reset_inflight_croc_offers() -> None:
+    """A bot restart kills croc children; make those offers retryable."""
+    try:
+        names = os.listdir(CROC_OFFER_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(CROC_OFFER_DIR, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                offer = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if offer.get("status") == "uploading":
+            offer["status"] = "failed"
+            try:
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(offer, handle)
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+
 def load_croc_offer(token: str) -> dict | None:
     if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
         return None
@@ -5706,6 +5731,7 @@ async def post_init(application: Application) -> None:
 
 
 async def main():
+    reset_inflight_croc_offers()
     if not TOKEN:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
 
