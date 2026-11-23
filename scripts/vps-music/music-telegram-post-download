@@ -104,7 +104,21 @@ find_existing_audio() {
   return 1
 }
 
-if [[ "$strict" -eq 1 ]]; then
+if [[ -n "${ECHO_DUB_FILE_MANIFEST:-}" && -f "${ECHO_DUB_FILE_MANIFEST}" ]]; then
+  mapfile -t CANDS < <(
+    /usr/bin/python3 - "$ECHO_DUB_FILE_MANIFEST" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for path in data.get("files") or []:
+    if isinstance(path, str) and path:
+        print(path)
+PY
+    )
+  if [[ ${#CANDS[@]} -eq 0 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: empty delivery manifest"
+    exit 4
+  fi
+elif [[ "$strict" -eq 1 ]]; then
   mapfile -t CANDS < <(
     find "$ROOT" -type f -name "*.aiff" \( -newer "$MARKER" -o -cnewer "$MARKER" \) 2>/dev/null \
       | sort -Vu || true

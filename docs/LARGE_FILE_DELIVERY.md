@@ -101,3 +101,20 @@ rm -f "$marker"
 - The offer callback must come from the chat and user that received the file.
 - If croc is missing, the bot keeps the file on the server and reports that the transfer helper is unavailable.
 - Do not paste stored links into public chats; they are bearer links for the encrypted file.
+
+
+## Playlist delivery choice
+
+A playlist download no longer starts sending files immediately. When the download finishes, the bot posts:
+
+```text
+✅ Downloaded 12 tracks · 640.2 MB
+
+How do you want them delivered?
+
+[📦 Zip + croc] [📱 Telegram]
+```
+
+- **Zip + croc** creates one zip (or sends a single track as-is), uploads it with `croc store`, and returns the browser link and CLI token.
+- **Telegram** sends the tracks individually with the normal metadata card and buttons. Any file over 49 MB falls back to the existing per-file croc offer.
+- Delivery manifests live under `/root/bots/echodubbot/playlist_deliveries/` and expire after 48 hours.

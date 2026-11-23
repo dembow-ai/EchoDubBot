@@ -9,6 +9,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta
 
 from telegram import (
@@ -108,6 +109,13 @@ CROC_OFFER_DIR = os.getenv(
 CROC_CALLBACK_RE = re.compile(r"^croc:(s|n):([0-9a-f]{12})$")
 CROC_BIN = os.getenv("ECHO_DUB_CROC_BIN", "/usr/local/bin/croc").strip()
 CROC_LOG_DIR = os.getenv("ECHO_DUB_CROC_LOG_DIR", "/srv/music/logs").strip()
+CROC_TMP_DIR = os.getenv("ECHO_DUB_CROC_TMP_DIR", "/srv/music/croc_tmp").strip()
+CROC_UPLOAD_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_CROC_UPLOAD_TIMEOUT", "3600"))
+TELEGRAM_DELIVERY_TIMEOUT_SEC = int(os.getenv("ECHO_DUB_TELEGRAM_DELIVERY_TIMEOUT", "7200"))
+PLAYLIST_DELIVERY_DIR = os.getenv(
+    "ECHO_DUB_PLAYLIST_DELIVERY_DIR", "/root/bots/echodubbot/playlist_deliveries"
+).strip()
+PLAYLIST_DELIVERY_RE = re.compile(r"^pld:(z|t):([0-9a-f]{12})$")
 MAX_CONCURRENT_DOWNLOADS_PER_USER = int(
     os.getenv("ECHO_DUB_MAX_CONCURRENT_PER_USER", "0") or "0"
 )
@@ -4051,6 +4059,9 @@ async def queue_playlist_download(
         requester_chat_id=requester_chat_id_for_env(update)
     )
     env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+    env["ECHO_DUB_DELIVERY_ASK"] = "1"
+    env["ECHO_DUB_DELIVERY_TOKEN"] = token
+    env["ECHO_DUB_DELIVERY_DIR"] = PLAYLIST_DELIVERY_DIR
     if update.effective_user:
         env["ECHO_DUB_REQUESTER_USER_ID"] = str(update.effective_user.id)
 
@@ -4130,6 +4141,188 @@ async def on_playlist_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         f"{result.get('tracks', 0)} Qobuz tracks · private\n{result['url']}",
         reply_markup=build_playlist_keyboard(token, playlist),
     )
+
+
+def load_playlist_delivery(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(PLAYLIST_DELIVERY_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    files = [item for item in payload.get("files") or [] if os.path.isfile(item)]
+    if not files:
+        return None
+    payload["files"] = files
+    return payload
+
+
+async def deliver_playlist_croc(status, delivery: dict) -> None:
+    files = delivery.get("files") or []
+    token = str(delivery.get("token") or secrets.token_hex(6))
+    title = str(delivery.get("title") or "EchoDub playlist")
+    total = sum(os.path.getsize(path) for path in files if os.path.isfile(path))
+    if total > 1024 * 1024 * 1024:
+        await status.edit_text(
+            "❌ This playlist is over 1 GB, which is larger than a single croc store."
+        )
+        return
+
+    send_path = files[0]
+    if len(files) > 1:
+        await status.edit_text(f"📦 Zipping {len(files)} tracks…")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-") or "playlist"
+        zip_dir = CROC_TMP_DIR
+        os.makedirs(zip_dir, mode=0o700, exist_ok=True)
+        send_path = os.path.join(zip_dir, f"{token}-{safe}.zip")
+
+        def _zip() -> None:
+            with zipfile.ZipFile(send_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for index, path in enumerate(files, 1):
+                    zf.write(path, arcname=f"{index:02d} - {os.path.basename(path)}")
+
+        await asyncio.to_thread(_zip)
+        total = os.path.getsize(send_path)
+
+    await status.edit_text(
+        f"🔐 Encrypting and uploading {total / 1048576:.1f} MB to croc…"
+    )
+    log_dir = CROC_LOG_DIR
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    log_path = os.path.join(log_dir, f"croc-playlist-{token}.log")
+    try:
+        with open(log_path, "wb") as log_handle:
+            proc = await asyncio.create_subprocess_exec(
+                CROC_BIN,
+                "--yes",
+                "--ignore-stdin",
+                "store",
+                "--downloads",
+                "3",
+                "--expiration",
+                "1d",
+                send_path,
+                stdout=log_handle,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=CROC_UPLOAD_TIMEOUT_SEC)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                await status.edit_text("❌ Croc upload timed out.")
+                return
+    except OSError as exc:
+        await status.edit_text(f"❌ Croc upload failed.\n{type(exc).__name__}")
+        return
+
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            output = handle.read()
+    except OSError:
+        output = ""
+    browser, stored_token = _croc_store_links(output)
+    if proc.returncode != 0 or not browser:
+        await status.edit_text(
+            "❌ Croc upload failed. The encrypted file is still on the server."
+        )
+        return
+
+    if len(files) > 1:
+        try:
+            os.remove(send_path)
+        except OSError:
+            pass
+
+    label = os.path.basename(send_path) if len(files) == 1 else f"{len(files)} tracks"
+    body = (
+        f"🔐 {label}\n"
+        f"{total / 1048576:.1f} MB · expires in 24 hours · 3 downloads\n\n"
+        f"{browser}"
+    )
+    if stored_token:
+        body += f"\n\nCLI token:\n{stored_token}"
+    await status.edit_text(body)
+
+
+async def deliver_playlist_telegram(status, delivery: dict) -> None:
+    files = delivery.get("files") or []
+    token = str(delivery.get("token") or secrets.token_hex(6))
+    marker = os.path.join(PLAYLIST_DELIVERY_DIR, f"{token}.marker")
+    os.makedirs(PLAYLIST_DELIVERY_DIR, mode=0o700, exist_ok=True)
+    with open(marker, "w", encoding="utf-8"):
+        pass
+    await status.edit_text(f"📱 Sending {len(files)} tracks to Telegram…")
+    env = subprocess_env_for_orpheus_dl(
+        requester_chat_id=int(delivery["chat_id"])
+        if str(delivery.get("chat_id") or "").lstrip("-").isdigit()
+        else None
+    )
+    env["ECHO_DUB_TELEGRAM_CHAT_ID"] = str(delivery.get("chat_id") or "")
+    env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+    env["ECHO_DUB_REQUESTER_USER_ID"] = str(delivery.get("requester_id") or "")
+    env["ECHO_DUB_FILE_MANIFEST"] = os.path.join(
+        PLAYLIST_DELIVERY_DIR, f"{token}.json"
+    )
+    env["ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE"] = "0"
+    env["SEND_DOWNLOAD_PREVIEW"] = "1"
+    proc = await asyncio.create_subprocess_exec(
+        "/usr/local/bin/music-telegram-post-download",
+        "orpheus",
+        "/srv/music",
+        marker,
+        str(delivery.get("title") or "EchoDub playlist"),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=TELEGRAM_DELIVERY_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        await status.edit_text("❌ Telegram delivery timed out.")
+        return
+    finally:
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+    if proc.returncode != 0:
+        detail = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        await status.edit_text(
+            "❌ Telegram delivery failed."
+            + (f"\n{detail[-300:]}" if detail else "")
+        )
+        return
+    await status.edit_text(f"✅ Sent {len(files)} tracks to Telegram.")
+
+
+async def on_playlist_delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = PLAYLIST_DELIVERY_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    action, token = match.groups()
+    delivery = load_playlist_delivery(token)
+    if not delivery:
+        await q.answer("This delivery has expired.", show_alert=True)
+        return
+    requester = str(delivery.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This playlist belongs to someone else.", show_alert=True)
+        return
+    await q.answer()
+    if action == "z":
+        await deliver_playlist_croc(q.message, delivery)
+    else:
+        await deliver_playlist_telegram(q.message, delivery)
 
 
 def load_croc_offer(token: str) -> dict | None:
@@ -4251,7 +4444,7 @@ async def on_croc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             stderr=asyncio.subprocess.STDOUT,
         )
     try:
-        returncode = await asyncio.wait_for(proc.wait(), timeout=900)
+        returncode = await asyncio.wait_for(proc.wait(), timeout=CROC_UPLOAD_TIMEOUT_SEC)
     except asyncio.TimeoutError:
         try:
             proc.kill()
@@ -5572,6 +5765,9 @@ async def main():
     )
     app.add_handler(
         CallbackQueryHandler(on_croc_callback, pattern=r"^croc:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_playlist_delivery_callback, pattern=r"^pld:")
     )
     app.add_handler(
         CallbackQueryHandler(on_playlist_choice_callback, pattern=r"^plc:")
