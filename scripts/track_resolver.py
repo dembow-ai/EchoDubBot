@@ -303,14 +303,22 @@ def spotify_metadata(url: str) -> dict | None:
     name = (entity.get("name") or entity.get("title") or "").strip()
     if not name:
         return None
+    duration = entity.get("duration")
+    if isinstance(duration, dict):
+        duration_sec = int(duration.get("totalMilliseconds", 0) / 1000)
+    elif isinstance(duration, (int, float)):
+        duration_sec = int(duration / 1000) if duration > 10000 else int(duration)
+    else:
+        duration_sec = 0
+    album = entity.get("albumOfTrack")
     return {
         "source": "spotify",
         "kind": entity.get("type") or kind,
         "id": entity.get("id") or spotify_id,
         "artist": ", ".join(artists),
         "title": name,
-        "album": ((entity.get("albumOfTrack") or {}).get("name") or ""),
-        "duration": int((entity.get("duration") or {}).get("totalMilliseconds", 0) / 1000),
+        "album": ((album.get("name") or "") if isinstance(album, dict) else ""),
+        "duration": duration_sec,
         "release_date": ((entity.get("releaseDate") or {}).get("isoString") or "")[:10],
     }
 

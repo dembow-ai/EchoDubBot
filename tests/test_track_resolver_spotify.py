@@ -25,7 +25,7 @@ class SpotifyMetadataTests(unittest.TestCase):
                                 "id": "abc123",
                                 "artists": [{"name": "Daft Punk"}, {"name": "Pharrell Williams"}],
                                 "albumOfTrack": {"name": "Random Access Memories"},
-                                "duration": {"totalMilliseconds": 369000},
+                                "duration": 369000,
                                 "releaseDate": {"isoString": "2013-05-17T00:00:00Z"},
                             }
                         }
