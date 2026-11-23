@@ -37,6 +37,7 @@ from telegram.error import BadRequest
 
 import track_resolver
 import streamrip_manager
+import playlist_converter
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_IDS_RAW = os.getenv("ALLOWED_CHAT_IDS", "").strip()
@@ -92,6 +93,11 @@ DL_MEDIA_DIR = os.getenv(
     "ECHO_DUB_MEDIA_MANIFEST_DIR", "/root/bots/echodubbot/dl_media"
 ).strip()
 DL_MEDIA_CALLBACK_RE = re.compile(r"^dlm:([0-9a-f]{12}):([ms])$")
+PLAYLIST_STATE_DIR = os.getenv(
+    "ECHO_DUB_PLAYLIST_STATE_DIR", "/root/bots/echodubbot/playlist_sessions"
+).strip()
+PLAYLIST_CALLBACK_RE = re.compile(r"^pl:(dl|mk):([0-9a-f]{12})$")
+PLAYLIST_CHOICE_RE = re.compile(r"^plc:([0-9a-f]{12}):(\d+):(\d+)$")
 MAX_CONCURRENT_DOWNLOADS_PER_USER = int(
     os.getenv("ECHO_DUB_MAX_CONCURRENT_PER_USER", "0") or "0"
 )
@@ -2881,6 +2887,9 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     url, title = extract_url_and_title(raw)
     if url:
+        if playlist_converter.detect(url):
+            await queue_playlist_link(update, context, url, title=title)
+            return
         if is_spotify_url(url):
             await queue_spotify_dl(update, context, title=title, url=url)
             return
@@ -3663,6 +3672,405 @@ async def _delete_message_later(message, seconds: int = 60) -> None:
         await message.delete()
     except Exception:
         pass
+
+
+def _playlist_sessions_dir() -> str:
+    os.makedirs(PLAYLIST_STATE_DIR, mode=0o700, exist_ok=True)
+    return PLAYLIST_STATE_DIR
+
+
+def save_playlist_session(
+    playlist: playlist_converter.Playlist,
+    chat_id: int | str,
+    requester_id: int | str,
+) -> str:
+    directory = _playlist_sessions_dir()
+    now = int(time.time())
+    for name in os.listdir(directory):
+        path = os.path.join(directory, name)
+        try:
+            if now - os.path.getmtime(path) > 7 * 24 * 3600:
+                os.remove(path)
+        except OSError:
+            pass
+    token = secrets.token_hex(6)
+    payload = {
+        "token": token,
+        "created_at": now,
+        "chat_id": str(chat_id),
+        "requester_id": str(requester_id),
+        "playlist": playlist.as_dict(),
+        "qobuz": None,
+    }
+    path = os.path.join(directory, f"{token}.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.chmod(path, 0o600)
+    return token
+
+
+def load_playlist_session(token: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        return None
+    path = os.path.join(PLAYLIST_STATE_DIR, f"{token}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def save_playlist_payload(payload: dict) -> None:
+    token = str(payload.get("token") or "")
+    if not re.fullmatch(r"[0-9a-f]{12}", token):
+        return
+    os.makedirs(PLAYLIST_STATE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(PLAYLIST_STATE_DIR, f"{token}.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.chmod(path, 0o600)
+
+
+def save_playlist_qobuz(token: str, result: dict) -> None:
+    payload = load_playlist_session(token)
+    if not payload:
+        return
+    payload["qobuz"] = result
+    save_playlist_payload(payload)
+
+
+def _candidate_labels(track: playlist_converter.Track) -> list[str]:
+    titles = [str(item.get("title") or "Unknown") for item in track.candidates[:4]]
+    pending = []
+    for candidate in track.candidates[:4]:
+        title = str(candidate.get("title") or "Unknown")
+        artist = str(candidate.get("artist") or "")
+        label = f"{title} — {artist}" if titles.count(title) > 1 and artist else title
+        pending.append((label, str(candidate.get("service") or "")))
+    labels = []
+    for label, service in pending:
+        if labels.count(label) or sum(1 for other, _ in pending if other == label) > 1:
+            label = f"{label} [{service.capitalize()}]"
+        labels.append(label[:60])
+    return labels
+
+
+def build_playlist_review(
+    token: str, playlist: playlist_converter.Playlist
+) -> tuple[str, InlineKeyboardMarkup | None, playlist_converter.Track | None]:
+    pending = playlist_converter.uncertain_tracks(playlist)
+    if not pending:
+        return ("", None, None)
+    track = pending[0]
+    total = len(pending)
+    text = (
+        f"🔎 Review {total} uncertain track{'s' if total != 1 else ''}\n"
+        f"Source: {track.artist} — {track.title}\n"
+        "Pick the closest Qobuz match:"
+    )
+    labels = _candidate_labels(track)
+    buttons = [
+        InlineKeyboardButton(
+            label or f"Candidate {index + 1}",
+            callback_data=f"plc:{token}:{track.position}:{index}",
+        )
+        for index, label in enumerate(labels)
+    ]
+    rows = [[button] for button in buttons]
+    return text, InlineKeyboardMarkup(rows), track
+
+
+def playlist_from_session(payload: dict) -> playlist_converter.Playlist:
+    data = payload.get("playlist") or {}
+    tracks = [
+        playlist_converter.Track(**track)
+        for track in data.get("tracks", [])
+        if isinstance(track, dict)
+    ]
+    return playlist_converter.Playlist(
+        source=str(data.get("source") or ""),
+        kind=str(data.get("kind") or ""),
+        title=str(data.get("title") or "Playlist"),
+        url=str(data.get("url") or ""),
+        cover=str(data.get("cover") or ""),
+        truncated=bool(data.get("truncated")),
+        tracks=tracks,
+    )
+
+
+def build_playlist_keyboard(
+    token: str, playlist: playlist_converter.Playlist | None = None
+) -> InlineKeyboardMarkup:
+    row = [
+        InlineKeyboardButton("⬇️ Download all", callback_data=f"pl:dl:{token}")
+    ]
+    if playlist is None or playlist_converter.qobuz_tracks(playlist):
+        row.append(
+            InlineKeyboardButton(
+                "🎧 Create Qobuz playlist", callback_data=f"pl:mk:{token}"
+            )
+        )
+    return InlineKeyboardMarkup([row])
+
+
+def build_playlist_summary(playlist: playlist_converter.Playlist) -> str:
+    matched = sum(1 for track in playlist.tracks if track.match_status == "matched")
+    uncertain = sum(1 for track in playlist.tracks if track.match_status == "uncertain")
+    missing = len(playlist.tracks) - matched - uncertain
+    counts = {
+        service: sum(
+            1
+            for track in playlist.tracks
+            if track.match_status == "matched" and track.target_service == service
+        )
+        for service in ("qobuz", "tidal", "deezer")
+    }
+    lines = [
+        f"🎧 {playlist.title}",
+        f"{playlist.source.capitalize()} · {len(playlist.tracks)} tracks",
+        f"Matched {matched} · Qobuz {counts['qobuz']} · Tidal {counts['tidal']} · Deezer {counts['deezer']}",
+        f"Uncertain {uncertain} · Missing {missing}",
+    ]
+    if playlist.truncated:
+        lines.append("Source list was truncated; showing the first portion.")
+    if not matched:
+        lines.append("No confident Qobuz matches. Nothing will be added.")
+    else:
+        lines.append("Choose an action below. Uncertain tracks are excluded.")
+    return "\n".join(lines)
+
+
+async def queue_playlist_link(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    url: str,
+    title: str = "",
+) -> int:
+    target = update.callback_query.message if update.callback_query else update.message
+    if not target:
+        return 1
+    detected = playlist_converter.detect(url)
+    if not detected:
+        return 1
+    status = await target.reply_text(
+        f"🎧 {detected['source'].capitalize()} playlist · reading track list…"
+    )
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        last_percent = {"value": -1}
+
+        def progress(done: int, total: int) -> None:
+            if not total:
+                return
+            percent = int(done * 100 / total)
+            if done < total and percent < last_percent["value"] + 10:
+                return
+            last_percent["value"] = percent
+            text = f"🎧 Matching tracks · {done}/{total}"
+            asyncio.run_coroutine_threadsafe(status.edit_text(text), loop)
+
+        try:
+            playlist = await asyncio.to_thread(
+                playlist_converter.analyze, url, progress
+            )
+        except Exception as exc:
+            await status.edit_text(f"❌ Playlist read failed.\n{type(exc).__name__}")
+            return
+        chat_id = update.effective_chat.id if update.effective_chat else ""
+        requester = update.effective_user.id if update.effective_user else ""
+        token = await asyncio.to_thread(
+            save_playlist_session, playlist, chat_id, requester
+        )
+        payload = await asyncio.to_thread(load_playlist_session, token) or {}
+        payload["summary_message_id"] = status.message_id
+        await asyncio.to_thread(save_playlist_payload, payload)
+        matched = sum(
+            1 for track in playlist.tracks if track.match_status == "matched"
+        )
+        keyboard = build_playlist_keyboard(token, playlist) if matched else None
+        await status.edit_text(
+            build_playlist_summary(playlist), reply_markup=keyboard
+        )
+        review_text, review_keyboard, _track = build_playlist_review(token, playlist)
+        if review_text and review_keyboard is not None:
+            review = await target.reply_text(
+                review_text, reply_markup=review_keyboard
+            )
+            payload["review_message_id"] = review.message_id
+            await asyncio.to_thread(save_playlist_payload, payload)
+
+    asyncio.create_task(run())
+    return 0
+
+
+async def on_playlist_choice_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    q = update.callback_query
+    if not q:
+        return
+    match = PLAYLIST_CHOICE_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    token, position_raw, candidate_raw = match.groups()
+    payload = load_playlist_session(token)
+    if not payload:
+        await q.answer("This playlist session has expired.", show_alert=True)
+        return
+    requester = str(payload.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This playlist belongs to someone else.", show_alert=True)
+        return
+    playlist = playlist_from_session(payload)
+    track = playlist_converter.apply_choice(
+        playlist, int(position_raw), int(candidate_raw)
+    )
+    if not track:
+        await q.answer("That choice is no longer available.", show_alert=True)
+        return
+    payload["playlist"] = playlist.as_dict()
+    save_playlist_payload(payload)
+    await q.answer("Match saved.")
+
+    review_text, review_keyboard, _next_track = build_playlist_review(token, playlist)
+    if review_text and review_keyboard is not None:
+        try:
+            await q.edit_message_text(review_text, reply_markup=review_keyboard)
+        except BadRequest:
+            pass
+        return
+
+    try:
+        await q.edit_message_text("✅ Review complete. All uncertain tracks are resolved.")
+    except BadRequest:
+        pass
+    summary_id = payload.get("summary_message_id")
+    chat_id = payload.get("chat_id")
+    if summary_id and chat_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=int(chat_id),
+                message_id=int(summary_id),
+                text=build_playlist_summary(playlist),
+                reply_markup=build_playlist_keyboard(token, playlist),
+            )
+        except Exception:
+            pass
+
+
+async def queue_playlist_download(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    playlist: playlist_converter.Playlist,
+    token: str,
+    status,
+) -> int:
+    matched = playlist_converter.matched_tracks(playlist)
+    if not matched:
+        await status.edit_text("❌ No Qobuz, Tidal, or Deezer matches to download.")
+        return 1
+    tracks = [
+        {
+            "service": track.target_service,
+            "url": track.target_url,
+            "title": f"{track.artist} — {track.title}",
+            "position": track.position,
+        }
+        for track in sorted(matched, key=lambda item: item.position)
+        if track.target_url
+    ]
+    manifest_path = os.path.join(PLAYLIST_STATE_DIR, f"{token}.download.json")
+    with open(manifest_path, "w", encoding="utf-8") as handle:
+        json.dump({"tracks": tracks}, handle)
+    os.chmod(manifest_path, 0o600)
+
+    env = subprocess_env_for_orpheus_dl(
+        requester_chat_id=requester_chat_id_for_env(update)
+    )
+    env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
+    if update.effective_user:
+        env["ECHO_DUB_REQUESTER_USER_ID"] = str(update.effective_user.id)
+
+    proc = await asyncio.create_subprocess_exec(
+        "/usr/local/bin/music-playlist-dl",
+        manifest_path,
+        playlist.title,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        detail = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        await status.edit_text(
+            "❌ Playlist download failed."
+            + (f"\n{detail[:200]}" if detail else "")
+        )
+    return proc.returncode
+
+
+async def on_playlist_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q:
+        return
+    match = PLAYLIST_CALLBACK_RE.match((q.data or "").strip())
+    if not match:
+        await q.answer()
+        return
+    action, token = match.groups()
+    payload = load_playlist_session(token)
+    if not payload:
+        await q.answer("This playlist session has expired.", show_alert=True)
+        return
+    requester = str(payload.get("requester_id") or "")
+    user_id = str(update.effective_user.id) if update.effective_user else ""
+    if requester and user_id and requester != user_id:
+        await q.answer("This playlist belongs to someone else.", show_alert=True)
+        return
+    playlist = playlist_from_session(payload)
+    if not playlist_converter.matched_tracks(playlist):
+        await q.answer("No confident Qobuz/Tidal/Deezer matches.", show_alert=True)
+        return
+
+    status = q.message
+    result = payload.get("qobuz") or {}
+    if action == "dl":
+        await q.answer()
+        await status.edit_text(
+            f"⬇️ Downloading {len(playlist_converter.matched_tracks(playlist))} tracks"
+        )
+        await queue_playlist_download(update, context, playlist, token, status)
+        return
+
+    if not playlist_converter.qobuz_tracks(playlist):
+        await q.answer("No Qobuz matches to create a playlist.", show_alert=True)
+        return
+    if not result.get("url"):
+        try:
+            await status.edit_text("🎧 Creating private Qobuz playlist…")
+            result = await asyncio.to_thread(
+                playlist_converter.create_qobuz_playlist,
+                playlist,
+                f"{playlist.title} · {playlist.source.capitalize()} → Qobuz",
+            )
+            save_playlist_qobuz(token, result)
+            await q.answer()
+        except Exception as exc:
+            await q.answer("Qobuz playlist creation failed.", show_alert=True)
+            await status.edit_text(f"❌ Qobuz playlist creation failed.\n{type(exc).__name__}")
+            return
+    else:
+        await q.answer()
+
+    await status.edit_text(
+        f"🎧 {result.get('name') or playlist.title}\n"
+        f"{result.get('tracks', 0)} Qobuz tracks · private\n{result['url']}",
+        reply_markup=build_playlist_keyboard(token, playlist),
+    )
 
 
 async def on_download_media_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4614,6 +5022,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url, title = extract_url_and_title(text)
+    if url and playlist_converter.detect(url):
+        await queue_playlist_link(update, context, url, title=title)
+        return
     if url and ORPHEUS_DL_ENABLED and is_spotify_url(url):
         await queue_spotify_dl(update, context, title=title, url=url)
         return
@@ -4941,6 +5352,12 @@ async def main():
     )
     app.add_handler(
         CallbackQueryHandler(on_download_media_callback, pattern=r"^dlm:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_playlist_choice_callback, pattern=r"^plc:")
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_playlist_callback, pattern=r"^pl:")
     )
     app.add_handler(CallbackQueryHandler(on_home_callback, pattern=r"^home:"))
     app.add_handler(CallbackQueryHandler(on_admin_panel_callback, pattern=r"^admin:"))

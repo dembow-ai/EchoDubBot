@@ -432,6 +432,65 @@ class TelegramUxHelperTests(unittest.TestCase):
         self.assertIn("[orpheus]", text)
 
 
+class PlaylistReviewTests(unittest.TestCase):
+    def test_uncertain_track_gets_four_song_title_buttons(self):
+        import playlist_converter as pc
+
+        bot = load_bot_module()
+        artists = ["Artist"] * 4
+        candidates = [
+            {
+                "service": "tidal",
+                "id": str(i),
+                "url": f"https://tidal.com/browse/track/{i}",
+                "title": f"Song {i}",
+                "artist": artists[i],
+                "score": 0.8,
+            }
+            for i in range(4)
+        ]
+        track = pc.Track(
+            position=1,
+            title="Song",
+            artist="Artist",
+            match_status="uncertain",
+            candidates=candidates,
+        )
+        playlist = pc.Playlist(
+            source="spotify", kind="playlist", title="Mix", url="u", tracks=[track]
+        )
+        text, keyboard, chosen = bot.build_playlist_review("a" * 12, playlist)
+        self.assertIn("Source: Artist — Song", text)
+        self.assertEqual(chosen, track)
+        buttons = keyboard.inline_keyboard
+        self.assertEqual(len(buttons), 4)
+        self.assertEqual([row[0].text for row in buttons], [f"Song {i}" for i in range(4)])
+        self.assertEqual(buttons[0][0].callback_data, f"plc:{'a'*12}:1:0")
+
+    def test_keyboard_hides_qobuz_action_when_only_tidal_matches(self):
+        import playlist_converter as pc
+
+        bot = load_bot_module()
+        track = pc.Track(
+            position=1,
+            title="Song",
+            artist="Artist",
+            match_status="matched",
+            target_service="tidal",
+            target_id="1",
+            target_url="https://tidal.com/browse/track/1",
+        )
+        playlist = pc.Playlist(
+            source="spotify", kind="playlist", title="Mix", url="u", tracks=[track]
+        )
+        keyboard = bot.build_playlist_keyboard("b" * 12, playlist)
+        labels = [button.text for row in keyboard.inline_keyboard for button in row]
+        self.assertEqual(labels, ["⬇️ Download all"])
+        summary = bot.build_playlist_summary(playlist)
+        self.assertIn("Tidal 1", summary)
+        self.assertIn("Qobuz 0", summary)
+
+
 class DeliveryOrderTests(unittest.TestCase):
     def test_unavailable_reply_contains_purchase_links(self):
         bot = load_bot_module()

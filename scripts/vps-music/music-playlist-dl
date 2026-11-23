@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Download a resolved playlist from Qobuz/Tidal/Deezer in one background job.
+#
+# Usage: music-playlist-dl /path/to/manifest.json "Playlist title"
+# Manifest: {"tracks":[{"service":"qobuz|tidal|deezer","url":"...","title":"..."}]}
+#
+# Env: ECHO_DUB_TELEGRAM_CHAT_ID, ECHO_DUB_STATUS_MESSAGE_ID,
+#      ECHO_DUB_REQUESTER_USER_ID, ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS
+set -euo pipefail
+
+MANIFEST="${1:-}"
+TITLE="${2:-playlist}"
+[[ -f "$MANIFEST" ]] || { echo "manifest missing: $MANIFEST" >&2; exit 2; }
+[[ -f /root/bots/echodubbot/.env ]] || { echo "bot env missing" >&2; exit 3; }
+
+MUSIC_HOME="/srv/music"
+OUT_DIR="$MUSIC_HOME/orpheus"
+ORPHEUS_HOME="${ORPHEUS_HOME:-/root/apps/orpheusdl}"
+RIP="/root/apps/streamrip/.venv/bin/rip"
+STATUS_HELPER="/usr/local/bin/music-telegram-status"
+LOG_DIR="$MUSIC_HOME/logs"
+mkdir -p "$OUT_DIR" "$LOG_DIR"
+TS="$(date +%Y%m%d-%H%M%S)"
+SAFE="$(printf "%s" "$TITLE" | tr -cs "A-Za-z0-9._-" "-" | sed "s/^-*//; s/-*$//")"
+LOG="$LOG_DIR/${TS}_${SAFE:-playlist}.log"
+
+items="$(/usr/bin/python3 - "$MANIFEST" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for item in data.get("tracks") or []:
+    service = str(item.get("service") or "").strip().lower()
+    url = str(item.get("url") or "").strip()
+    title = str(item.get("title") or "").replace("\t", " ").replace("\n", " ")
+    if service and url:
+        print(f"{service}\t{url}\t{title}")
+PY
+)"
+COUNT="$(printf "%s\n" "$items" | sed '/^$/d' | wc -l | tr -d ' ')"
+[[ "$COUNT" -gt 0 ]] || { echo "no tracks to download" >&2; exit 4; }
+
+export ECHO_DUB_TELEGRAM_CHAT_ID ECHO_DUB_STATUS_MESSAGE_ID ECHO_DUB_REQUESTER_USER_ID
+export ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS
+export MUSIC_CONVERT_AIFF=0 ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE=0 SEND_DOWNLOAD_PREVIEW=1
+
+nohup /bin/bash -c '
+  set -uo pipefail
+  MANIFEST="$1"; TITLE="$2"; COUNT="$3"; LOG="$4"; OUT_DIR="$5"; RIP="$6"; ORPHEUS_HOME="$7"; STATUS_HELPER="$8"
+  exec >>"$LOG" 2>&1
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] playlist-dl start title=$TITLE count=$COUNT"
+  MARKER=$(mktemp /tmp/music-playlist-marker.XXXXXX)
+  touch "$MARKER"
+  trap "rm -f \"$MARKER\"" EXIT
+
+  ok=0; failed=0; index=0
+  while IFS=$'"'"'\t'"'"' read -r service url item_title; do
+    [[ -n "${service:-}" && -n "${url:-}" ]] || continue
+    index=$((index + 1))
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [$index/$COUNT] $service $url $item_title"
+    if [[ -x "$STATUS_HELPER" && -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" ]]; then
+      "$STATUS_HELPER" edit "⬇️ Playlist · $index/$COUNT · ${item_title:-$TITLE}" || true
+    fi
+    if [[ "$service" == "qobuz" && -x "$RIP" ]]; then
+      "$RIP" --config-path /root/.config/streamrip/config.toml --no-progress -f "$OUT_DIR" url "$url"
+    else
+      ( cd "$ORPHEUS_HOME" && ./orpheus.sh --no-progress -o "$OUT_DIR" "$url" )
+    fi
+    rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      ok=$((ok + 1))
+    else
+      failed=$((failed + 1))
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] failed [$index] rc=$rc $url"
+    fi
+    sleep 1
+  done < <(/usr/bin/python3 - "$MANIFEST" <<'"'"'PY'"'"'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for item in data.get("tracks") or []:
+    service = str(item.get("service") or "").strip().lower()
+    url = str(item.get("url") or "").strip()
+    title = str(item.get("title") or "").replace("\t", " ").replace("\n", " ")
+    if service and url:
+        print(f"{service}\t{url}\t{title}")
+PY
+)
+
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] downloads finished ok=$ok failed=$failed"
+
+  if [[ "$ok" -gt 0 && -x /usr/local/bin/music-telegram-post-download ]]; then
+    /usr/local/bin/music-telegram-post-download orpheus "$(dirname "$OUT_DIR")" "$MARKER" "$TITLE"
+    PREVIEW_RC=$?
+  else
+    PREVIEW_RC=3
+  fi
+
+  if [[ -x "$STATUS_HELPER" && -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" ]]; then
+    if [[ "$PREVIEW_RC" -eq 0 ]]; then
+      "$STATUS_HELPER" delete || true
+    elif [[ "$ok" -eq 0 ]]; then
+      "$STATUS_HELPER" edit "❌ Playlist download failed · $TITLE" || true
+    else
+      "$STATUS_HELPER" edit "Downloaded $ok track(s) · $failed failed\nDelivery may be incomplete." || true
+    fi
+  fi
+  [[ "$PREVIEW_RC" -eq 0 ]] && exit 0
+  [[ "$ok" -gt 0 ]] && exit 0
+  exit 1
+' _ "$MANIFEST" "$TITLE" "$COUNT" "$LOG" "$OUT_DIR" "$RIP" "$ORPHEUS_HOME" "$STATUS_HELPER" >/dev/null 2>&1 &
+
+PID=$!
+echo "queued pid=$PID"
+echo "log=$LOG"
+echo "count=$COUNT"
