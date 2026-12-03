@@ -39,6 +39,7 @@ from telegram.error import BadRequest
 import track_resolver
 import streamrip_manager
 import playlist_converter
+import link_metadata
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_IDS_RAW = os.getenv("ALLOWED_CHAT_IDS", "").strip()
@@ -68,6 +69,7 @@ CONVERT_STATE_FILE = "/root/bots/echodubbot/music_convert_aiff.state"
 PREVIEW_STATE_FILE = "/root/bots/echodubbot/send_download_preview.state"
 DELETE_FLAC_STATE_FILE = "/root/bots/echodubbot/delete_flac_after_aiff.state"
 DEVTOOLS_STATE_FILE = "/root/bots/echodubbot/echodub_devtools.state"
+LOSSY_320_STATE_FILE = "/root/bots/echodubbot/allow_lossy_320.state"
 SPEK_STATE_FILE = "/root/bots/echodubbot/spek_prefs.json"
 SPEK_PALETTES = ("audacity", "magma", "viridis", "inferno", "grayscale")
 SPEK_SIZE_PRESETS: dict[str, tuple[int, int]] = {
@@ -242,10 +244,13 @@ HELP_TEXT_VERBOSE = (
 
 
 def build_dl_howto_text() -> str:
-    """Member-facing how-to for Orpheus /dl (primary download path)."""
+    """Member-facing how-to for /dl (primary download path)."""
     return (
         "📥 /dl <url>  or  /dl \"Artist - Title\"\n"
         "Albums: /dl \"Artist - Album\" album\n"
+        "Paste any music link (Spotify, Bandcamp, Apple, YouTube):\n"
+        "it resolves to Qobuz/Tidal/Deezer and returns lossless.\n"
+        "Lossless only by default — 320 kbps is opt-in via /settings.\n"
         "Exact search match queues itself; else tap a button.\n"
         "/queue · /settings · /refreshui"
     )
@@ -471,6 +476,30 @@ INTENT_SCHEMA = {
             "confidence": {"type": "number"},
         },
         "required": ["intent", "normalized_query", "confidence"],
+        "additionalProperties": False,
+    },
+}
+
+ENTITY_SYSTEM_PROMPT = (
+    "You extract music release information for a Telegram download bot.\n"
+    "The user pasted a link the bot could not parse with its keyless extractors "
+    "(Bandcamp, Apple Music, YouTube, an arbitrary page). Identify the release "
+    "it refers to and return strict JSON: artist, title, kind.\n"
+    "kind is \"track\" for a single song and \"album\" for a full release.\n"
+    "Use only information actually present in the message or page text; never "
+    "invent a release. If you cannot identify one, return empty strings."
+)
+
+ENTITY_SCHEMA = {
+    "name": "echodub_music_entity",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "artist": {"type": "string"},
+            "title": {"type": "string"},
+            "kind": {"type": "string", "enum": ["track", "album"]},
+        },
+        "required": ["artist", "title", "kind"],
         "additionalProperties": False,
     },
 }
@@ -1380,6 +1409,25 @@ def write_preview_pref(enabled: bool) -> None:
     os.replace(tmp, PREVIEW_STATE_FILE)
 
 
+def read_lossy320_pref() -> bool:
+    """Allow 320 kbps lossy downloads; default OFF (lossless or nothing)."""
+    if os.path.isfile(LOSSY_320_STATE_FILE):
+        try:
+            with open(LOSSY_320_STATE_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip() == "1"
+        except OSError:
+            pass
+    return os.getenv("ECHO_DUB_ALLOW_LOSSY", "0") == "1"
+
+
+def write_lossy320_pref(enabled: bool) -> None:
+    os.makedirs(os.path.dirname(LOSSY_320_STATE_FILE), exist_ok=True)
+    tmp = LOSSY_320_STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("1" if enabled else "0")
+    os.replace(tmp, LOSSY_320_STATE_FILE)
+
+
 def read_delete_flac_pref() -> bool:
     """Remove .flac after successful AIFF conversion; state file wins over .env."""
     if os.path.isfile(DELETE_FLAC_STATE_FILE):
@@ -1555,6 +1603,9 @@ def subprocess_env_for_orpheus_dl(
     env["MUSIC_DELETE_FLAC_AFTER_AIFF"] = "0"
     env["ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE"] = "0"
     env["SEND_DOWNLOAD_PREVIEW"] = "1" if read_preview_pref() else "0"
+    # Lossless-first: 0 (default) makes post-download refuse and delete any
+    # lossy file; 1 only when the 320 kbps toggle in /settings is ON.
+    env["ECHO_DUB_ALLOW_LOSSY"] = "1" if read_lossy320_pref() else "0"
     env.pop("ECHO_DUB_TELEGRAM_CHAT_ID", None)
     if requester_chat_id is not None:
         env["ECHO_DUB_TELEGRAM_CHAT_ID"] = str(requester_chat_id)
@@ -1738,17 +1789,34 @@ async def queue_lossless_dl(
         if target:
             await target.reply_text(message)
         return 1
-    command = (
-        "music-streamrip-dl"
-        if streamrip_manager.ready_for_url(url)
-        else "music-orpheus-dl"
-    )
+    # Streamrip is the single downloader. A URL whose source is not validated
+    # (no authenticated credentials) fails loudly instead of silently falling
+    # back to a second downloader.
+    if not streamrip_manager.ready_for_url(url):
+        message = (
+            "⚠️ No verified source for this link.\n"
+            "Qobuz, Tidal or Deezer must pass music-streamrip-validate first."
+        )
+        if status_message is not None:
+            try:
+                await status_message.edit_text(message)
+                return 1
+            except Exception:
+                pass
+        target = (
+            update.callback_query.message
+            if update and update.callback_query
+            else (update.message if update else None)
+        )
+        if target:
+            await target.reply_text(message)
+        return 1
     return await _queue_download_job(
         update,
         context,
         title,
         url,
-        command,
+        "music-streamrip-dl",
         status_message=status_message,
     )
 
@@ -1829,6 +1897,133 @@ async def queue_spotify_dl(
     )
 
 
+def ai_extract_music_entity(text: str) -> dict | None:
+    """
+    LLM fallback for links the keyless extractors cannot parse.
+    Returns {"artist", "title", "kind"} or None; never a guess with empty fields.
+    """
+    if INCO_API_KEY and INCO_INTENT_MODEL:
+        api_key, base_url, model = INCO_API_KEY, INCO_BASE_URL, INCO_INTENT_MODEL
+    elif FIREWORKS_API_KEY and FIREWORKS_INTENT_MODEL:
+        api_key, base_url, model = (
+            FIREWORKS_API_KEY,
+            FIREWORKS_BASE_URL,
+            FIREWORKS_INTENT_MODEL,
+        )
+    else:
+        return None
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": ENTITY_SYSTEM_PROMPT},
+            {"role": "user", "content": (text or "")[:2000]},
+        ],
+        "response_format": {"type": "json_schema", "json_schema": ENTITY_SCHEMA},
+    }
+    if api_key == INCO_API_KEY:
+        payload["reasoning_effort"] = "low"
+        payload["max_tokens"] = 200
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=INTENT_CLASSIFIER_TIMEOUT_SEC) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+        content = json.loads(body)["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+    except (
+        KeyError,
+        IndexError,
+        TypeError,
+        ValueError,
+        urllib.error.URLError,
+        TimeoutError,
+    ):
+        return None
+    artist = str(parsed.get("artist") or "").strip()
+    title = str(parsed.get("title") or "").strip()
+    kind = str(parsed.get("kind") or "").strip().lower()
+    if kind not in ("track", "album"):
+        kind = "track"
+    if not artist or not title:
+        return None
+    return {"artist": artist, "title": title, "kind": kind}
+
+
+async def queue_any_link_dl(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
+) -> int:
+    """
+    Paste any music link (Spotify album, Bandcamp, Apple Music, YouTube, ...).
+    Resolve it keylessly — with the AI extractor as fallback — and download the
+    lossless copy from whichever of Qobuz/Tidal/Deezer is authenticated.
+    """
+    if not update.message:
+        return 1
+    note = await update.message.reply_text("🔎 Resolving link…")
+
+    entity = await asyncio.to_thread(link_metadata.extract, url)
+    if not entity:
+        entity = await asyncio.to_thread(ai_extract_music_entity, url)
+    if not entity:
+        await safe_edit(
+            note,
+            "Could not identify that link.\n"
+            'Try /dl "Artist - Title" or a Tidal/Deezer/Qobuz link.',
+        )
+        return 1
+
+    artist = str(entity.get("artist") or "").strip()
+    name = str(entity.get("title") or "").strip()
+    kind = str(entity.get("kind") or "track").strip().lower()
+    if kind not in ("track", "album"):
+        kind = "track"
+    label = " - ".join(part for part in (artist, name) if part) or title
+
+    winner = None
+    try:
+        payload = await run_orpheus_catalog_search(
+            f"{artist} {name}".strip(), kind=kind, limit=8
+        )
+    except Exception:
+        payload = {}
+    if payload:
+        winner, _, _ = pick_orpheus_dl_match(
+            payload, query_artist=artist, query_title=name
+        )
+    if not winner or not winner.get("url"):
+        try:
+            links = await asyncio.to_thread(
+                track_resolver.purchase_links, artist, name
+            )
+        except Exception:
+            links = []
+        reply = build_unavailable_reply(
+            label or url, links, "Not found on Qobuz, Tidal or Deezer."
+        )
+        if len(reply) > 4000:
+            reply = reply[:3997] + "..."
+        await edit_or_send(note, reply)
+        return 1
+
+    service = (winner.get("service") or "Tidal").capitalize()
+    await safe_edit(note, f"Link → {service} · {label}")
+    return await queue_lossless_dl(
+        update,
+        context,
+        title=label,
+        url=str(winner["url"]),
+        status_message=note,
+    )
+
+
 def clear_reply_keyboard():
     """Hide the sticky reply keyboard under the chat input (client-side until sent)."""
     return ReplyKeyboardRemove()
@@ -1843,6 +2038,10 @@ def settings_body_text() -> str:
     size = "tg" if spek["size"] == "tg" else "hi"
     lines = [
         f"Preview: {'ON' if prev else 'OFF'} · DevTools: {'ON' if dev else 'OFF'}",
+        (
+            f"320 kbps: {'ON' if read_lossy320_pref() else 'OFF'}"
+            f"{'' if read_lossy320_pref() else ' (lossless only)'}"
+        ),
         (
             f"Spek: {'ON' if spek['enabled'] else 'OFF'} · {spek['palette']} · "
             f"{scale} · {roll} · {size}"
@@ -1875,6 +2074,7 @@ def build_settings_keyboard() -> InlineKeyboardMarkup:
     prev_on = read_preview_pref()
     delf_on = read_delete_flac_pref()
     dev_on = read_devtools_pref()
+    lossy_on = read_lossy320_pref()
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -1884,6 +2084,16 @@ def build_settings_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(
                 ("✅ " if not prev_on else "○ ") + "Preview OFF",
                 callback_data="prev:off",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                ("✅ " if lossy_on else "○ ") + "320 kbps ON",
+                callback_data="lossy:on",
+            ),
+            InlineKeyboardButton(
+                ("✅ " if not lossy_on else "○ ") + "320 kbps OFF",
+                callback_data="lossy:off",
             ),
         ],
         [
@@ -2983,14 +3193,20 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await queue_playlist_link(update, context, url, title=title)
             return
         if is_spotify_url(url):
-            await queue_spotify_dl(update, context, title=title, url=url)
+            if "/album/" in url.lower():
+                # Spotify albums resolve to a full lossless release on the
+                # three download services; queue_spotify_dl is track-only.
+                await queue_any_link_dl(update, context, title=title, url=url)
+            else:
+                await queue_spotify_dl(update, context, title=title, url=url)
             return
-        if not is_orpheus_dl_url(url):
-            await update.message.reply_text(
-                "Unsupported host for /dl. Use a Tidal, Deezer, Spotify, or Qobuz link."
-            )
+        if is_orpheus_dl_url(url):
+            await queue_lossless_dl(update, context, title=title, url=url)
             return
-        await queue_lossless_dl(update, context, title=title, url=url)
+        # Any other host (Bandcamp, Apple Music, YouTube, arbitrary page):
+        # resolve the release, then download lossless if it exists.
+        await queue_any_link_dl(update, context, title=title, url=url)
+        return
         return
 
     # Text query: Artist - Title / album (no URL).
@@ -5051,6 +5267,13 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             text=settings_body_text(),
             reply_markup=build_settings_keyboard(),
         )
+    elif data in ("lossy:on", "lossy:off"):
+        write_lossy320_pref(data == "lossy:on")
+        await q.answer("Saved.")
+        await q.edit_message_text(
+            text=settings_body_text(),
+            reply_markup=build_settings_keyboard(),
+        )
     elif data in ("dfc:on", "dfc:off"):
         if not read_devtools_pref():
             await q.answer(
@@ -5697,10 +5920,18 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await queue_playlist_link(update, context, url, title=title)
         return
     if url and ORPHEUS_DL_ENABLED and is_spotify_url(url):
-        await queue_spotify_dl(update, context, title=title, url=url)
+        if "/album/" in url.lower():
+            await queue_any_link_dl(update, context, title=title, url=url)
+        else:
+            await queue_spotify_dl(update, context, title=title, url=url)
         return
     if url and ORPHEUS_DL_ENABLED and is_orpheus_dl_url(url):
         await queue_lossless_dl(update, context, title=title, url=url)
+        return
+    if url and ORPHEUS_DL_ENABLED:
+        # Any pasted link (Bandcamp, Apple Music, YouTube, ...): resolve it to
+        # Qobuz/Tidal/Deezer and return lossless when it exists there.
+        await queue_any_link_dl(update, context, title=title, url=url)
         return
     if url and not INCO_API_KEY and not FIREWORKS_API_KEY:
         await queue_music_fetch(update, context, title=title, url=url)

@@ -415,6 +415,122 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(winner["url"], "https://deezer.com/track/2")
 
+    async def test_any_link_resolves_and_queues_lossless(self):
+        note = mock.MagicMock()
+        note.edit_text = mock.AsyncMock()
+        note.message_id = 5
+        message = types.SimpleNamespace(reply_text=mock.AsyncMock(return_value=note))
+        update = types.SimpleNamespace(
+            message=message,
+            effective_chat=types.SimpleNamespace(id=99),
+            effective_user=types.SimpleNamespace(id=7),
+        )
+        payload = {
+            "services": {
+                "tidal": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://tidal.com/browse/track/1",
+                }],
+                "deezer": [],
+            }
+        }
+        with mock.patch.object(
+            self.bot.link_metadata,
+            "extract",
+            return_value={"artist": "Artist", "title": "Song", "kind": "track"},
+        ) as extract, mock.patch.object(
+            self.bot,
+            "run_orpheus_catalog_search",
+            new=mock.AsyncMock(return_value=payload),
+        ), mock.patch.object(
+            self.bot,
+            "queue_lossless_dl",
+            new=mock.AsyncMock(return_value=0),
+        ) as queue:
+            rc = await self.bot.queue_any_link_dl(
+                update, None, title="", url="https://artist.bandcamp.com/track/song"
+            )
+        extract.assert_called_once_with("https://artist.bandcamp.com/track/song")
+        self.assertEqual(rc, 0)
+        queue.assert_awaited_once()
+        self.assertEqual(queue.await_args.kwargs["url"], "https://tidal.com/browse/track/1")
+        self.assertEqual(queue.await_args.kwargs["title"], "Artist - Song")
+
+    async def test_any_link_ai_fallback_when_keyless_fails(self):
+        note = mock.MagicMock()
+        note.edit_text = mock.AsyncMock()
+        note.message_id = 5
+        message = types.SimpleNamespace(reply_text=mock.AsyncMock(return_value=note))
+        update = types.SimpleNamespace(
+            message=message,
+            effective_chat=types.SimpleNamespace(id=99),
+            effective_user=types.SimpleNamespace(id=7),
+        )
+        payload = {
+            "services": {
+                "tidal": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://tidal.com/browse/track/1",
+                }],
+                "deezer": [],
+            }
+        }
+        with mock.patch.object(
+            self.bot.link_metadata, "extract", return_value=None
+        ), mock.patch.object(
+            self.bot,
+            "ai_extract_music_entity",
+            return_value={"artist": "Artist", "title": "Song", "kind": "track"},
+        ) as ai_extract, mock.patch.object(
+            self.bot,
+            "run_orpheus_catalog_search",
+            new=mock.AsyncMock(return_value=payload),
+        ), mock.patch.object(
+            self.bot,
+            "queue_lossless_dl",
+            new=mock.AsyncMock(return_value=0),
+        ):
+            rc = await self.bot.queue_any_link_dl(
+                update, None, title="", url="https://example.com/obscure"
+            )
+        ai_extract.assert_called_once()
+        self.assertEqual(rc, 0)
+
+    async def test_any_link_not_found_shows_purchase_links(self):
+        note = mock.MagicMock()
+        note.edit_text = mock.AsyncMock()
+        note.message_id = 5
+        message = types.SimpleNamespace(reply_text=mock.AsyncMock(return_value=note))
+        update = types.SimpleNamespace(
+            message=message,
+            effective_chat=types.SimpleNamespace(id=99),
+            effective_user=types.SimpleNamespace(id=7),
+        )
+        with mock.patch.object(
+            self.bot.link_metadata,
+            "extract",
+            return_value={"artist": "Artist", "title": "Song", "kind": "track"},
+        ), mock.patch.object(
+            self.bot,
+            "run_orpheus_catalog_search",
+            new=mock.AsyncMock(return_value={"services": {"tidal": [], "deezer": []}}),
+        ), mock.patch.object(
+            self.bot.track_resolver,
+            "purchase_links",
+            return_value=[{"provider": "Bandcamp", "url": "https://x.bandcamp.com/track/song"}],
+        ) as links, mock.patch.object(
+            self.bot,
+            "queue_lossless_dl",
+            new=mock.AsyncMock(return_value=0),
+        ) as queue:
+            rc = await self.bot.queue_any_link_dl(
+                update, None, title="", url="https://example.com/unknown"
+            )
+        links.assert_called_once()
+        self.assertEqual(rc, 1)
+        queue.assert_not_awaited()
+        self.assertIn("Bandcamp", note.edit_text.await_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

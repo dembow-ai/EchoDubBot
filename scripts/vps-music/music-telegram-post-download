@@ -89,19 +89,96 @@ normalize_media_name() {
 
 # Deduplicated downloads return "already exists" without producing a new file.
 # Re-send the exact existing track rather than reporting a delivery failure.
+#
+# Only the current provider's own library is consulted: a title match under a
+# different provider is NOT the requested download, so it must not be reused.
+# Within this provider, exact normalized-name matching is tried first, then a
+# token match (the library copy may be "Title.flac" instead of
+# "Artist - Title.flac", or carry a version suffix).
 find_existing_audio() {
-  local title want f norm
-  title="${JOB_TITLE:-}"
-  want="$(normalize_media_name "$title")"
-  [[ -n "$want" ]] || return 1
-  while IFS= read -r f; do
-    norm="$(normalize_media_name "$(basename "$f")")"
-    if [[ "$norm" == "$want" ]]; then
-      printf "%s\n" "$f"
-      return 0
-    fi
-  done < <(find "$ROOT" -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.aac' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.aiff' \) 2>/dev/null | sort -r)
-  return 1
+  local title="${JOB_TITLE:-}"
+  [[ -n "$title" ]] || return 1
+  MATCH_TITLE="$title" MATCH_ROOT="$ROOT" \
+  /usr/bin/python3 - <<'PY'
+import os, re, sys
+
+title = os.environ.get("MATCH_TITLE", "")
+root = os.environ.get("MATCH_ROOT", "")
+EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".aiff"}
+
+
+def norm(value):
+    value = re.sub(r"\.(flac|mp3|m4a|aac|ogg|opus|aiff)$", "", value, flags=re.I)
+    value = re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+    return re.sub(r"^\d+\s+", "", value)
+
+
+want_tokens = norm(title).split()
+if not want_tokens:
+    sys.exit(1)
+want_set = set(want_tokens)
+
+if " - " in title:
+    artist_part, title_part = title.split(" - ", 1)
+    core_set = set(norm(title_part).split())
+    artist_set = set(norm(artist_part).split())
+else:
+    core_set = set(want_tokens)
+    artist_set = set()
+
+
+def iter_audio(base):
+    if not base or not os.path.isdir(base):
+        return
+    for dirpath, _dirnames, filenames in os.walk(base):
+        for name in filenames:
+            if os.path.splitext(name)[1].lower() in EXTS:
+                yield os.path.join(dirpath, name)
+
+
+def exact_pass(base):
+    best = None
+    for path in iter_audio(base):
+        if norm(os.path.basename(path)).split() != want_tokens:
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        if best is None or mtime > best[0]:
+            best = (mtime, path)
+    return best[1] if best else None
+
+
+found = exact_pass(root)
+if found:
+    print(found)
+    sys.exit(0)
+
+scored = []
+for path in iter_audio(root):
+    tokens = set(norm(os.path.basename(path)).split())
+    if not tokens:
+        continue
+    if core_set and not core_set.issubset(tokens):
+        continue
+    subset = tokens.issubset(want_set) or want_set.issubset(tokens)
+    artist_hit = bool(artist_set) and artist_set.issubset(tokens)
+    if not (subset or artist_hit):
+        continue
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = 0
+    scored.append((len(tokens & want_set), mtime, path))
+
+if scored:
+    scored.sort(reverse=True)
+    print(scored[0][2])
+    sys.exit(0)
+
+sys.exit(1)
+PY
 }
 
 if [[ -n "${ECHO_DUB_FILE_MANIFEST:-}" && -f "${ECHO_DUB_FILE_MANIFEST}" ]]; then
@@ -689,6 +766,12 @@ send_for_chat() {
   local summary
   summary="$(printf '%s\n' "$meta_text" | sed -n '1p')"
   [[ -n "$summary" ]] || summary="$base"
+  # Lossless-first policy: when the provider could only serve lossy, the
+  # delivery must say so instead of passing a 320 off as lossless.
+  case "${file,,}" in
+    *.flac|*.aiff|*.wav|*.alac) ;;
+    *) summary="$(printf '%s · 320 kbps (lossy)' "$summary")" ;;
+  esac
 
   local file_artist="" file_title=""
   file_artist="$(meta "$file" artist)"
@@ -779,9 +862,23 @@ declare -A OVERSIZE_BY_CHAT
 IFS="," read -r -a id_arr <<< "$IDS"
 SENT=0
 OFFERED=0
+LOSSY_REFUSED=0
 for idx in "${!CANDS[@]}"; do
   track="${CANDS[$idx]}"
   tbase=$(basename "$track")
+  # Lossless-first: when the 320 kbps setting is OFF, a lossy file is refused
+  # and removed — the request is lossless or nothing.
+  case "${track,,}" in
+    *.flac|*.aiff|*.wav) ;;
+    *)
+      if [[ "${ECHO_DUB_ALLOW_LOSSY:-0}" != "1" ]]; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: refusing lossy $tbase (320 kbps disabled)"
+        rm -f "$track"
+        LOSSY_REFUSED=1
+        continue
+      fi
+      ;;
+  esac
   tsize=$(stat -c%s "$track" 2>/dev/null || echo 0)
   fix_audio_metadata "$track"
   meta_text=""
@@ -807,5 +904,18 @@ for offer_chat in "${!OVERSIZE_BY_CHAT[@]}"; do
 done
 
 echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: delivered ${SENT} file(s), croc offers ${OFFERED} (first=${BASE}; strict=${strict})"
-[[ "$SENT" -gt 0 || "$OFFERED" -gt 0 ]] || exit 3
-exit 0
+if [[ "$SENT" -gt 0 || "$OFFERED" -gt 0 ]]; then
+  exit 0
+fi
+if [[ "$LOSSY_REFUSED" -eq 1 ]]; then
+  refusal="$(printf '❌ Only 320 kbps (lossy) exists for %s.\nLossless-only is ON — enable 320 kbps in /settings to allow it.' "${JOB_TITLE:-$BASE}")"
+  for id in "${id_arr[@]}"; do
+    id="$(echo "$id" | xargs)"
+    [[ -z "$id" ]] && continue
+    tg_post_retry -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+      -d "chat_id=${id}" \
+      --data-urlencode "text=${refusal}" >/dev/null || true
+  done
+  exit 5
+fi
+exit 3

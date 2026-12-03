@@ -16,6 +16,7 @@ on:
       - "scripts/echodubbot_bot.py"
       - "scripts/track_resolver.py"
       - "scripts/streamrip_manager.py"
+      - "scripts/link_metadata.py"
       - "scripts/vps-music/**"
       - "ACCESS_AND_INVITES.txt"
       - "ACCESS_AND_INVITES_ELI5.txt"
@@ -41,6 +42,7 @@ jobs:
           set -euxo pipefail
           sudo install -m 0644 scripts/echodubbot_bot.py /root/bots/echodubbot/bot.py
           sudo install -m 0644 scripts/track_resolver.py /root/bots/echodubbot/track_resolver.py
+          sudo install -m 0644 scripts/link_metadata.py /root/bots/echodubbot/link_metadata.py
           sudo install -m 0644 scripts/streamrip_manager.py /root/bots/echodubbot/streamrip_manager.py
           sudo install -m 0644 scripts/playlist_converter.py /root/bots/echodubbot/playlist_converter.py
           sudo install -m 0755 scripts/vps_reset_allowlist_keep_one.py /root/bots/echodubbot/vps_reset_allowlist_keep_one.py
@@ -80,7 +82,7 @@ jobs:
           sleep 2
           sudo systemctl is-active echodubbot
           if [ -x /root/bots/echodubbot/.venv/bin/python ]; then
-            sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py /root/bots/echodubbot/track_resolver.py /root/bots/echodubbot/streamrip_manager.py /root/bots/echodubbot/playlist_converter.py
+            sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py /root/bots/echodubbot/track_resolver.py /root/bots/echodubbot/streamrip_manager.py /root/bots/echodubbot/playlist_converter.py /root/bots/echodubbot/link_metadata.py
           else
             sudo python3 -m py_compile /root/bots/echodubbot/bot.py
           fi
