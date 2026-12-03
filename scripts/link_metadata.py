@@ -1,0 +1,216 @@
+"""Keyless metadata extraction for pasted music links.
+
+Given any URL (Bandcamp track/album, Apple Music, YouTube, SoundCloud,
+Spotify album, or a generic page), return {"artist", "title", "kind"} so the
+Tidal/Deezer/Qobuz catalog search can find the same release and the bot can
+download lossless from an authenticated provider.
+
+No API keys and no model in the loop: plain HTTP fetches plus the public
+oEmbed/og-metadata endpoints every provider serves anyway. The bot's AI
+extractor is only the fallback for pages this cannot parse.
+"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.parse
+import urllib.request
+
+UA = "songbot/0.1 (+https://github.com/nousresearch/hermes)"
+TIMEOUT = 12
+
+
+def _get_text(url: str) -> str | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+            return response.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def _get_json(url: str) -> dict | None:
+    text = _get_text(url)
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _unescape(value: str) -> str:
+    try:
+        return json.loads(f'"{value}"')
+    except ValueError:
+        return value
+
+
+def _clean(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").replace("\u200b", "")).strip(" -–— ")
+
+
+# ---------------------------------------------------------------- regexes
+OG_TITLE = re.compile(
+    r'<meta\s+(?:property|name)=["\'](?:og:title|title)["\']\s+'
+    r'content=["\']([^"\']*)["\']',
+    re.I,
+)
+OG_SITE = re.compile(
+    r'<meta\s+(?:property|name)=["\']og:site_name["\']\s+content=["\']([^"\']*)["\']',
+    re.I,
+)
+BC_ARTIST = re.compile(r'"artist":\s*"((?:[^"\\]|\\.)*)"')
+BC_ALBUM_TITLE = re.compile(r'"album_title":\s*"((?:[^"\\]|\\.)*)"')
+BC_TRACK_TITLE = re.compile(r'"title":\s*"((?:[^"\\]|\\.)*)"')
+APPLE_ID = re.compile(r"music\.apple\.com/(?:[a-z]{2}/)?(?:album|song)/[^/?#]*/(?:id)?(pl\.[A-Za-z0-9]+|\d+)", re.I)
+YOUTUBE_ID = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})")
+
+
+# ---------------------------------------------------------------- providers
+def _spotify(url: str) -> dict | None:
+    # track_resolver already reads the keyless Spotify embed page for any kind.
+    try:
+        from track_resolver import spotify_metadata
+    except ImportError:
+        return None
+    data = spotify_metadata(url)
+    if not data:
+        return None
+    kind = "album" if str(data.get("kind", "")).lower() in ("album",) else "track"
+    return {
+        "artist": _clean(str(data.get("artist") or "")),
+        "title": _clean(str(data.get("album" if kind == "album" else "title") or "")),
+        "kind": kind,
+    }
+
+
+def _deezer(url: str) -> dict | None:
+    match = re.search(r"deezer\.com/(?:[a-z]{2}/)?(track|album)/(\d+)", url, re.I)
+    if not match:
+        return None
+    kind, item_id = match.group(1).lower(), match.group(2)
+    data = _get_json(f"https://api.deezer.com/{kind}/{item_id}")
+    if not data or "error" in data:
+        return None
+    artist = ""
+    artist_obj = data.get("artist") or {}
+    if isinstance(artist_obj, dict):
+        artist = str(artist_obj.get("name") or "")
+    return {
+        "artist": _clean(artist),
+        "title": _clean(str(data.get("title") or "")),
+        "kind": kind,
+    }
+
+
+def _bandcamp(url: str) -> dict | None:
+    if "bandcamp.com" not in url.lower():
+        return None
+    kind = "album" if re.search(r"/album/", url) else "track"
+    html = _get_text(url)
+    if not html:
+        return None
+    match = re.search(r"var TralbumData = (.*?);\s*</script>", html, re.S)
+    blob = match.group(1) if match else html
+    artist_m = BC_ARTIST.search(blob)
+    title_m = (BC_ALBUM_TITLE if kind == "album" else BC_TRACK_TITLE).search(blob)
+    artist = _unescape(artist_m.group(1)) if artist_m else ""
+    title = _unescape(title_m.group(1)) if title_m else ""
+    if not title:
+        og = OG_TITLE.search(html)
+        if og:
+            raw = _clean(og.group(1))
+            if " - " in raw and not artist:
+                artist, title = [p.strip() for p in raw.split(" - ", 1)]
+            else:
+                title = raw
+    if not artist:
+        site = OG_SITE.search(html)
+        artist = _clean(site.group(1)) if site else ""
+    if not title:
+        return None
+    return {"artist": _clean(artist), "title": _clean(title), "kind": kind}
+
+
+def _apple_music(url: str) -> dict | None:
+    match = APPLE_ID.search(url)
+    if not match:
+        return None
+    data = _get_json(f"https://itunes.apple.com/lookup?id={urllib.parse.quote(match.group(1))}")
+    results = (data or {}).get("results") or []
+    if not results:
+        return None
+    row = results[0]
+    wrapper = str(row.get("wrapperType") or "")
+    kind = "album" if wrapper == "collection" or bool(row.get("collectionName")) else "track"
+    title_key = "collectionName" if kind == "album" else "trackName"
+    title = str(row.get(title_key) or row.get("trackName") or row.get("collectionName") or "")
+    return {
+        "artist": _clean(str(row.get("artistName") or "")),
+        "title": _clean(title),
+        "kind": kind,
+    }
+
+
+def _oembed(endpoint: str, url: str, kind_hint: str = "track") -> dict | None:
+    data = _get_json(f"{endpoint}?url={urllib.parse.quote(url, safe='')}&format=json")
+    if not data:
+        return None
+    title = str(data.get("title") or "")
+    author = str(data.get("author_name") or "")
+    if not title:
+        return None
+    artist, name = author, title
+    if " - " in title and not author:
+        artist, name = [p.strip() for p in title.split(" - ", 1)]
+    return {"artist": _clean(artist), "title": _clean(name), "kind": kind_hint}
+
+
+def _generic(url: str) -> dict | None:
+    html = _get_text(url)
+    if not html:
+        return None
+    og = OG_TITLE.search(html)
+    if not og:
+        return None
+    raw = _clean(og.group(1))
+    site = OG_SITE.search(html)
+    site_name = _clean(site.group(1)) if site else ""
+    artist, title = "", raw
+    if " - " in raw:
+        left, right = [p.strip() for p in raw.split(" - ", 1)]
+        artist, title = (left, right) if site_name.lower() in left.lower() else ("", raw)
+    if not artist and site_name:
+        artist = site_name
+    if not title:
+        return None
+    return {"artist": _clean(artist), "title": _clean(title), "kind": "track"}
+
+
+def extract(url: str) -> dict | None:
+    """Return {"artist", "title", "kind"} for a pasted music link, or None."""
+    value = (url or "").strip()
+    if not value.startswith(("http://", "https://")):
+        return None
+    low = value.lower()
+    if "spotify.com" in low:
+        return _spotify(value)
+    if "deezer.com" in low:
+        return _deezer(value)
+    if "bandcamp.com" in low:
+        return _bandcamp(value)
+    if "music.apple.com" in low:
+        return _apple_music(value)
+    if "youtube.com" in low or "youtu.be" in low:
+        return _oembed("https://www.youtube.com/oembed", value)
+    if "soundcloud.com" in low:
+        return _oembed("https://soundcloud.com/oembed", value, kind_hint="track")
+    return _generic(value)
+
+
+if __name__ == "__main__":
+    import sys
+
+    out = extract(" ".join(sys.argv[1:]))
+    print(json.dumps(out, indent=2, ensure_ascii=False))

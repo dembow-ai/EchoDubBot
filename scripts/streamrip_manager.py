@@ -7,7 +7,10 @@ from pathlib import Path
 READY_FILE = Path(
     os.getenv("STREAMRIP_READY_FILE", "/root/.config/streamrip/available-sources")
 )
-SUPPORTED_SOURCES = {"qobuz"}
+# Every service music-streamrip-validate checks and streamrip-import-orpheus-config
+# can credential. Streamrip is the single downloader; a source not in the ready
+# file has no authenticated credentials and is rejected upstream.
+SUPPORTED_SOURCES = {"qobuz", "tidal", "deezer"}
 
 
 def source_for_url(url: str) -> str:

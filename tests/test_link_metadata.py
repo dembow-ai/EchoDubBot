@@ -1,0 +1,91 @@
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import link_metadata as lm
+
+BANDCAMP_ALBUM_HTML = (
+    "<html><head><meta property='og:title' content='Wraz. - Thump'></head>"
+    "<script>var TralbumData = {\"artist\": \"Wraz.\", \"album_title\": \"Thump\", "
+    "\"trackinfo\": [{\"title\": \"Thump\"}]};</script></html>"
+)
+BANDCAMP_TRACK_HTML = (
+    "<html><script>var TralbumData = {\"artist\": \"Wraz.\", "
+    "\"current\": {\"title\": \"Thump\"}};</script></html>"
+)
+
+
+class LinkMetadataTests(unittest.TestCase):
+    def test_bandcamp_album_page(self):
+        with mock.patch.object(lm, "_get_text", return_value=BANDCAMP_ALBUM_HTML):
+            out = lm.extract("https://wraz.bandcamp.com/album/thump")
+        self.assertEqual(out["artist"], "Wraz.")
+        self.assertEqual(out["title"], "Thump")
+        self.assertEqual(out["kind"], "album")
+
+    def test_bandcamp_track_page(self):
+        with mock.patch.object(lm, "_get_text", return_value=BANDCAMP_TRACK_HTML):
+            out = lm.extract("https://wraz.bandcamp.com/track/thump")
+        self.assertEqual(out["artist"], "Wraz.")
+        self.assertEqual(out["title"], "Thump")
+        self.assertEqual(out["kind"], "track")
+
+    def test_deezer_url_uses_api(self):
+        with mock.patch.object(
+            lm,
+            "_get_json",
+            return_value={"title": "Thump", "artist": {"name": "Wraz."}},
+        ) as get_json:
+            out = lm.extract("https://www.deezer.com/track/12345")
+        get_json.assert_called_once_with("https://api.deezer.com/track/12345")
+        self.assertEqual(out["artist"], "Wraz.")
+        self.assertEqual(out["title"], "Thump")
+        self.assertEqual(out["kind"], "track")
+
+    def test_apple_music_uses_itunes_lookup(self):
+        with mock.patch.object(
+            lm,
+            "_get_json",
+            return_value={
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "artistName": "Wraz.",
+                        "collectionName": "Thump",
+                    }
+                ]
+            },
+        ):
+            out = lm.extract("https://music.apple.com/us/album/thump/1234")
+        self.assertEqual(out["artist"], "Wraz.")
+        self.assertEqual(out["title"], "Thump")
+        self.assertEqual(out["kind"], "album")
+
+    def test_oembed_provider(self):
+        with mock.patch.object(
+            lm, "_get_json", return_value={"title": "Thump", "author_name": "Wraz."}
+        ):
+            out = lm.extract("https://www.youtube.com/watch?v=abc12345")
+        self.assertEqual(out["artist"], "Wraz.")
+        self.assertEqual(out["title"], "Thump")
+
+    def test_generic_page_og_title(self):
+        html = "<meta property='og:site_name' content='Wraz.'>" "<meta property='og:title' content='Thump'>"
+        with mock.patch.object(lm, "_get_text", return_value=html):
+            out = lm.extract("https://example.com/thump")
+        self.assertEqual(out["artist"], "Wraz.")
+        self.assertEqual(out["title"], "Thump")
+
+    def test_unparseable_page_returns_none(self):
+        with mock.patch.object(lm, "_get_text", return_value=""):
+            self.assertIsNone(lm.extract("https://example.com/nothing"))
+
+    def test_non_url_returns_none(self):
+        self.assertIsNone(lm.extract("not a url"))
+
+
+if __name__ == "__main__":
+    unittest.main()

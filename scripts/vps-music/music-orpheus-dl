@@ -80,25 +80,67 @@ nohup /bin/bash -c '
   trap cleanup EXIT
 
   mkdir -p "$OUT_DIR"
+
+  run_download() {
+    # -o overrides download_path; quality comes from settings.json (hifi → FLAC).
+    ( cd "$ORPHEUS_HOME" && ./orpheus.sh -o "$OUT_DIR" "$URL" )
+  }
+  run_post_download() {
+    PREVIEW_RC=3
+    if [[ -x /usr/local/bin/music-telegram-post-download ]]; then
+      set +e
+      /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
+      PREVIEW_RC=$?
+      set -e
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview rc=$PREVIEW_RC"
+    else
+      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview skipped (helper missing)"
+    fi
+  }
+
   set +e
   if [[ -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" && -x /usr/local/bin/music-telegram-status ]]; then
     /usr/local/bin/music-telegram-status edit "Downloading · ${TITLE:-track}" || true
   fi
-  # -o overrides download_path; quality comes from settings.json (hifi → FLAC).
-  ( cd "$ORPHEUS_HOME" && ./orpheus.sh -o "$OUT_DIR" "$URL" )
+  run_download
   RC=$?
   set -e
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl finished rc=$RC"
 
   PREVIEW_RC=3
-  if [[ "$RC" -eq 0 ]] && [[ -x /usr/local/bin/music-telegram-post-download ]]; then
+  if [[ "$RC" -eq 0 ]]; then
+    run_post_download
+  fi
+
+  # A dedup/skip is only valid within this provider library. If the local
+  # lookup missed, do not end the job here: retry the real provider download so
+  # the requested track is actually fetched from the authenticated source.
+  # Orpheus skips when the target file already exists, so force the retry with
+  # ignore_existing_files=true (restoring settings.json afterwards).
+  if [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 4 ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl no deliverable file; retrying with existing-file override"
+    if [[ -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" && -x /usr/local/bin/music-telegram-status ]]; then
+      /usr/local/bin/music-telegram-status edit "Retrying · ${TITLE:-track}" || true
+    fi
+    ORPHEUS_SETTINGS="$ORPHEUS_HOME/config/settings.json"
+    ORPHEUS_SETTINGS_BAK=""
+    if [[ -f "$ORPHEUS_SETTINGS" ]]; then
+      ORPHEUS_SETTINGS_BAK="$(mktemp /tmp/orpheus-settings.XXXXXX)"
+      cp "$ORPHEUS_SETTINGS" "$ORPHEUS_SETTINGS_BAK"
+      sed -i "s/\"ignore_existing_files\": false/\"ignore_existing_files\": true/" "$ORPHEUS_SETTINGS" || true
+    fi
     set +e
-    /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
-    PREVIEW_RC=$?
+    run_download
+    RC=$?
     set -e
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview rc=$PREVIEW_RC"
-  elif [[ "$RC" -eq 0 ]]; then
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview skipped (helper missing)"
+    if [[ -n "$ORPHEUS_SETTINGS_BAK" ]]; then
+      cp "$ORPHEUS_SETTINGS_BAK" "$ORPHEUS_SETTINGS"
+      rm -f "$ORPHEUS_SETTINGS_BAK"
+    fi
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl retry finished rc=$RC"
+    if [[ "$RC" -eq 0 ]]; then
+      run_post_download
+    fi
   fi
 
   if [[ "$RC" -eq 0 ]]; then
@@ -110,8 +152,10 @@ nohup /bin/bash -c '
   if [[ -n "${ECHO_DUB_STATUS_MESSAGE_ID:-}" && -x /usr/local/bin/music-telegram-status ]]; then
     if [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 0 ]]; then
       /usr/local/bin/music-telegram-status delete || true
+    elif [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 5 ]]; then
+      /usr/local/bin/music-telegram-status edit "❌ Lossless unavailable · ${TITLE:-track}\nOnly 320 kbps exists. Enable 320 kbps in /settings to allow lossy." || true
     elif [[ "$RC" -eq 0 && "$PREVIEW_RC" -eq 4 ]]; then
-      /usr/local/bin/music-telegram-status edit "Already downloaded · ${TITLE:-track}\nNo saved file matched this request." || true
+      /usr/local/bin/music-telegram-status edit "Download finished · ${TITLE:-track}\nCould not locate the saved file to send. Try /dl again." || true
     elif [[ "$RC" -eq 0 ]]; then
       /usr/local/bin/music-telegram-status edit "Downloaded · ${TITLE:-track}\nDelivery failed; file is saved on the server." || true
     else

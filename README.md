@@ -93,9 +93,11 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 
 **`/dl` notes**
 
-- URL hosts for Orpheus: Tidal, Deezer (Spotify / Qobuz only if modules + auth exist on the VPS)
+- URL hosts for `/dl`: Tidal, Deezer, Qobuz (whichever pass `music-streamrip-validate`)
+- **Any other music link works too** (Spotify album, Bandcamp track/album, Apple Music, YouTube, SoundCloud): `link_metadata.py` extracts artist/title keylessly (AI fallback via Inco/Fireworks), then the catalog search finds the lossless release on the three services
 - Text search: Tidal + Deezer; **exact** normalized match auto-queues (Tidal preferred if both); else tap a button
-- Orpheus path is **FLAC-only** (AIFF toggles apply only to legacy music-fetch)
+- `/dl` is **lossless-or-nothing** by default; a `320 kbps` toggle in `/settings` (state: `allow_lossy_320.state`) opts into lossy, and lossy deliveries are labeled `· 320 kbps (lossy)`
+- Delivery: ≤49 MB sent directly (sendAudio); >49 MB offered as an encrypted croc transfer with `[📦 Get file] [🔒 One-time code]` buttons
 
 ---
 
@@ -107,8 +109,8 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 Telegram → echodubbot_bot.py
          → text resolver + Tidal/Deezer catalog candidates
          → select a source verified by music-streamrip-validate
-         → music-streamrip-dl → Streamrip (or Orpheus fallback)
-         → music-telegram-post-download (+ optional spek PNG)
+         → music-streamrip-dl → Streamrip (single downloader; creds imported from Orpheus)
+         → music-telegram-post-download (+ optional spek PNG; lossy 320 deliveries are labeled)
          → music-event-log → /root/music-automation/events.jsonl  (/queue)
 ```
 
@@ -121,7 +123,7 @@ Paste Qobuz/Tidal URL or legacy /search
   → optional AIFF / delete FLAC / preview
 ```
 
-You host **Orpheus** (and optionally music-fetch) yourself. This repo supplies the bot + VPS helper scripts.
+You host **Streamrip** at `/root/apps/streamrip` (credentials imported from Orpheus via `streamrip-import-orpheus-config`) and optionally music-fetch yourself. This repo supplies the bot + VPS helper scripts.
 
 ---
 
@@ -130,7 +132,7 @@ You host **Orpheus** (and optionally music-fetch) yourself. This repo supplies t
 | Path | Purpose |
 |------|---------|
 | `scripts/echodubbot_bot.py` | Telegram bot: `/dl`, invites, queue, settings, compact UX |
-| `scripts/vps-music/music-orpheus-dl` | Orpheus download worker (FLAC staging + event log + preview) |
+| `scripts/vps-music/music-streamrip-dl` | Streamrip download worker (FLAC staging + event log + preview; single downloader) |
 | `scripts/vps-music/orpheus-search-json` | Tidal + Deezer catalog search for text `/dl` |
 | `scripts/vps-music/music-telegram-post-download` | Cover + audio + optional spek photo (requester chat) |
 | `scripts/vps-music/music-spek-spectrogram` | spek-cli / ffmpeg spectrogram helper |
