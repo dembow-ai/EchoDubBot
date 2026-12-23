@@ -89,7 +89,7 @@ nohup /bin/bash -c '
     PREVIEW_RC=3
     if [[ -x /usr/local/bin/music-telegram-post-download ]]; then
       set +e
-      /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE"
+      /usr/local/bin/music-telegram-post-download "$PROVIDER" "$MUSIC_HOME" "$MARKER" "$TITLE" "$URL"
       PREVIEW_RC=$?
       set -e
       echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] orpheus-dl telegram-preview rc=$PREVIEW_RC"

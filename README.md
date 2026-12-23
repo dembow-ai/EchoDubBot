@@ -110,6 +110,13 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 - Anyone not on the allow-list (arriving via invite link **or** by finding the bot) must send the access password before they are authorized (default `bonkdj`, override with `ECHO_DUB_JOIN_PASSWORD`)
 - A pending invite token is stashed and redeemed only after the password is accepted; 5 wrong attempts → 10-minute lockout; `/disapprove`-revoked users cannot rejoin with the password
 
+**Library index & `/history`**
+
+- Every delivered file is registered in a sqlite index (`/root/bots/echodubbot/library.db`, via `music-library`): normalized artist/title, ISRC (from tags), source, path, original URL
+- Dedup is **same-source by default and O(1)**: `find_existing_audio` consults the index first, filesystem scan only as fallback — a match in another provider's library is never a substitute for downloading
+- `/history` lists the chat's recent downloads with `↗️ n` buttons; tapping re-queues the original URL through the normal chain (streamrip dedups → existing copy is offered for re-send)
+- `music-library scan` bootstraps the index from existing `/srv/music` files; `music-library stats` shows per-source counts
+
 ---
 
 ## Architecture

@@ -40,6 +40,7 @@ import track_resolver
 import streamrip_manager
 import playlist_converter
 import link_metadata
+import music_library
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_IDS_RAW = os.getenv("ALLOWED_CHAT_IDS", "").strip()
@@ -261,6 +262,7 @@ def build_compact_help_text(*, can_manage: bool = False) -> str:
     lines = [
         "/dl - download FLAC (URL or \"Artist - Title\")",
         "/login - connect Qobuz / Tidal / Deezer (-q -t -d)",
+        "/history - recent downloads, tap to re-send",
         "/queue · /settings · /start",
     ]
     if can_manage:
@@ -2482,6 +2484,119 @@ async def handle_password_auth(
             f"❌ Wrong password. Try again ({left} attempt{'' if left == 1 else 's'} left)."
         )
     return True
+
+
+# ---------------------------------------------------------------- /history
+HISTORY_PICK_TTL_SEC = 86400
+_HISTORY_PICK_BY_TOKEN: dict[str, dict] = {}
+
+
+def register_history_picks(chat_id: str | int, rows: list[dict]) -> list[tuple[str, dict]]:
+    """Map opaque tokens -> history rows for re-send buttons."""
+    now_ts = int(time.time())
+    for token in [
+        tok
+        for tok, payload in _HISTORY_PICK_BY_TOKEN.items()
+        if now_ts - int(payload.get("ts") or 0) > HISTORY_PICK_TTL_SEC
+    ]:
+        _HISTORY_PICK_BY_TOKEN.pop(token, None)
+    registered: list[tuple[str, dict]] = []
+    for row in rows:
+        url = (row.get("url") or "").strip()
+        if not url:
+            continue
+        artist = str(row.get("artist") or "").strip()
+        title = str(row.get("title") or "").strip()
+        display = " - ".join(part for part in (artist, title) if part) or str(
+            row.get("job_title") or "track"
+        )
+        token = secrets.token_urlsafe(8)
+        _HISTORY_PICK_BY_TOKEN[token] = {
+            "url": url,
+            "title": display,
+            "chat_id": str(chat_id),
+            "ts": now_ts,
+        }
+        registered.append((token, row))
+    return registered
+
+
+def format_history_reply(rows: list[dict]) -> str:
+    if not rows:
+        return "No downloads yet. Send /dl <url> or a music link."
+    lines = ["🗂 Recent downloads:"]
+    for i, row in enumerate(rows, start=1):
+        artist = str(row.get("artist") or "").strip()
+        title = str(row.get("title") or "").strip()
+        display = " - ".join(part for part in (artist, title) if part) or str(
+            row.get("job_title") or "track"
+        )
+        source = str(row.get("source") or "?").capitalize()
+        size_mb = int(row.get("size") or 0) / (1024 * 1024)
+        size_bit = f" · {size_mb:.0f} MB" if size_mb >= 1 else ""
+        when = str(row.get("sent_at") or "")
+        lines.append(f"{i}. {display} · {source}{size_bit}")
+    return "\n".join(lines)
+
+
+async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    await maybe_send_id_once(update)
+    if not is_allowed(update):
+        await update.message.reply_text("Not authorized.")
+        return
+    chat_id = str(update.effective_chat.id)
+    try:
+        rows = await asyncio.to_thread(
+            music_library.history, chat_id, 10
+        )
+    except Exception as exc:  # noqa: BLE001
+        await update.message.reply_text(f"History unavailable: {type(exc).__name__}")
+        return
+    rows = [row for row in rows if row.get("url")]
+    picks = register_history_picks(chat_id, rows)
+    text = format_history_reply(rows)
+    if picks:
+        keyboard: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for i, (token, _row) in enumerate(picks, start=1):
+            if i > 10:
+                break
+            row.append(InlineKeyboardButton(f"↗️ {i}", callback_data=f"his:{token}"))
+            if len(row) == 5:
+                keyboard.append(row)
+                row = []
+        if row:
+            keyboard.append(row)
+        await update.message.reply_text(
+            text + "\n\nTap a number to download & deliver it again:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+    else:
+        await update.message.reply_text(text)
+
+
+async def handle_history_resend_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, token: str
+) -> None:
+    q = update.callback_query
+    payload = _HISTORY_PICK_BY_TOKEN.get(token or "")
+    if not q:
+        return
+    if not payload:
+        await q.answer("Expired — use /history again.", show_alert=True)
+        return
+    if str(update.effective_chat.id) != str(payload.get("chat_id")):
+        await q.answer("Not your history entry.", show_alert=True)
+        return
+    await q.answer("Re-queuing…")
+    await queue_lossless_dl(
+        update,
+        context,
+        title=str(payload.get("title") or ""),
+        url=str(payload.get("url") or ""),
+    )
 
 
 def clear_reply_keyboard():
@@ -5724,6 +5839,9 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if data.startswith("login:"):
         if await handle_login_callback(update, context, data.split(":", 1)[1]):
             return
+    if data.startswith("his:"):
+        await handle_history_resend_callback(update, context, data.split(":", 1)[1])
+        return
     if data in ("conv:on", "conv:off"):
         if not read_devtools_pref():
             await q.answer(
@@ -6716,6 +6834,7 @@ async def main():
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("settings", settings_cmd))
     app.add_handler(CommandHandler("login", login_cmd))
+    app.add_handler(CommandHandler("history", history_cmd))
     app.add_handler(CommandHandler("id", show_id))
     app.add_handler(CommandHandler("user", show_id))
     app.add_handler(CommandHandler("restart", restart_cmd))
