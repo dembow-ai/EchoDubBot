@@ -1,0 +1,181 @@
+import os
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import music_library as ml
+import track_resolver
+from test_orpheus_dl_query import load_bot_module
+
+
+class ResolverCacheTests(unittest.TestCase):
+    def setUp(self):
+        track_resolver._RESOLVE_CACHE.clear()
+
+    def tearDown(self):
+        track_resolver._RESOLVE_CACHE.clear()
+
+    def test_second_call_is_cached(self):
+        with mock.patch.object(
+            track_resolver, "_resolve_uncached", return_value={"status": "ok"}
+        ) as inner:
+            first = track_resolver.resolve("Daft Punk - Get Lucky")
+            second = track_resolver.resolve("Daft Punk - Get Lucky")
+        inner.assert_called_once()
+        self.assertEqual(first, second)
+
+    def test_different_query_bypasses_cache(self):
+        with mock.patch.object(
+            track_resolver, "_resolve_uncached", return_value={"status": "ok"}
+        ) as inner:
+            track_resolver.resolve("A - B")
+            track_resolver.resolve("C - D")
+        self.assertEqual(inner.call_count, 2)
+
+    def test_expired_entry_refetches(self):
+        track_resolver._RESOLVE_CACHE["a - b"] = (0.0, {"status": "stale"})
+        with mock.patch.object(
+            track_resolver, "_resolve_uncached", return_value={"status": "ok"}
+        ) as inner:
+            out = track_resolver.resolve("A - B")
+        inner.assert_called_once()
+        self.assertEqual(out["status"], "ok")
+
+
+class PrefsTests(unittest.TestCase):
+    def setUp(self):
+        self.db = f"/tmp/prefs-{unittest.TestCase.id(self).rsplit('.', 1)[-1]}-{id(self)}.db"
+        if os.path.exists(self.db):
+            os.remove(self.db)
+
+    def tearDown(self):
+        if os.path.exists(self.db):
+            os.remove(self.db)
+
+    def test_pref_roundtrip(self):
+        self.assertIsNone(ml.get_pref("99", "lossy320", db_path=self.db))
+        ml.set_pref("99", "lossy320", "1", db_path=self.db)
+        self.assertEqual(ml.get_pref("99", "lossy320", db_path=self.db), "1")
+        ml.set_pref("99", "lossy320", "0", db_path=self.db)
+        self.assertEqual(ml.get_pref("99", "lossy320", db_path=self.db), "0")
+
+    def test_prefs_are_per_chat(self):
+        ml.set_pref("99", "preview", "1", db_path=self.db)
+        self.assertIsNone(ml.get_pref("100", "preview", db_path=self.db))
+
+
+class PerUserSettingsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = load_bot_module()
+
+    def test_settings_keyboard_reflects_per_chat_pref(self):
+        chat_id = f"cfg{id(self)}"
+        self.addCallbackCleanup = None
+        with mock.patch.object(
+            self.bot.music_library, "get_pref", return_value="1"
+        ) as get_pref:
+            _, kb = self.bot.build_login_card if False else (None, None)
+            kb = self.bot.build_settings_keyboard(chat_id)
+        # lossy "1" and album_zip default "1" -> ON marks; preview "1" -> ON
+        labels = [btn.text for row in kb.inline_keyboard for btn in row]
+        self.assertIn("✅ 320 kbps ON", labels)
+        get_pref.assert_called()
+
+    async def test_lossy_toggle_writes_per_chat(self):
+        q = types.SimpleNamespace(
+            data="lossy:on",
+            answer=mock.AsyncMock(),
+            edit_message_text=mock.AsyncMock(),
+        )
+        update = types.SimpleNamespace(
+            callback_query=q, effective_chat=types.SimpleNamespace(id=77)
+        )
+        with mock.patch.object(
+            self.bot, "write_user_pref"
+        ) as write_pref, mock.patch.object(
+            self.bot.music_library, "get_pref", return_value=None
+        ):
+            await self.bot.on_settings_callback(update, None)
+        write_pref.assert_called_once_with(77, "lossy320", "1")
+
+
+class RetryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = load_bot_module()
+        self.bot._RETRY_BY_TOKEN.clear()
+
+    def tearDown(self):
+        self.bot._RETRY_BY_TOKEN.clear()
+
+    def test_register_retry_token_roundtrip(self):
+        token = self.bot.register_retry_token("https://tidal.com/browse/track/1", "A - B", "99")
+        self.assertIn(token, self.bot._RETRY_BY_TOKEN)
+        self.assertEqual(self.bot._RETRY_BY_TOKEN[token]["url"], "https://tidal.com/browse/track/1")
+
+    async def test_retry_callback_requeues(self):
+        token = self.bot.register_retry_token(
+            "https://tidal.com/browse/track/1", "A - B", "99"
+        )
+        q = types.SimpleNamespace(
+            data=f"rty:{token}", answer=mock.AsyncMock()
+        )
+        update = types.SimpleNamespace(
+            callback_query=q,
+            effective_chat=types.SimpleNamespace(id=99),
+            effective_user=types.SimpleNamespace(id=7),
+            message=None,
+        )
+        with mock.patch.object(
+            self.bot, "queue_lossless_dl", new=mock.AsyncMock(return_value=0)
+        ) as queue:
+            await self.bot.handle_retry_callback(update, None, token)
+        queue.assert_awaited_once()
+        self.assertEqual(queue.await_args.kwargs["url"], "https://tidal.com/browse/track/1")
+
+    async def test_retry_callback_rejects_other_chat(self):
+        token = self.bot.register_retry_token("https://x/1", "A - B", "99")
+        q = types.SimpleNamespace(data=f"rty:{token}", answer=mock.AsyncMock())
+        update = types.SimpleNamespace(
+            callback_query=q,
+            effective_chat=types.SimpleNamespace(id=111),
+            effective_user=types.SimpleNamespace(id=7),
+            message=None,
+        )
+        with mock.patch.object(
+            self.bot, "queue_lossless_dl", new=mock.AsyncMock(return_value=0)
+        ) as queue:
+            await self.bot.handle_retry_callback(update, None, token)
+        queue.assert_not_awaited()
+        q.answer.assert_awaited_once()
+
+
+class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = load_bot_module()
+        self.bot._ERROR_NOTIFY_COOLDOWN.clear()
+
+    def tearDown(self):
+        self.bot._ERROR_NOTIFY_COOLDOWN.clear()
+
+    async def test_error_dms_managers_with_cooldown(self):
+        context = types.SimpleNamespace(
+            error=RuntimeError("boom"),
+            bot=types.SimpleNamespace(send_message=mock.AsyncMock()),
+        )
+        update = types.SimpleNamespace(effective_chat=types.SimpleNamespace(id=42))
+        with mock.patch.object(self.bot, "USER_MANAGER_IDS", {"555"}, create=True):
+            await self.bot.on_bot_error(update, context)
+            await self.bot.on_bot_error(update, context)
+        self.assertEqual(context.bot.send_message.await_count, 1)
+        text = context.bot.send_message.await_args.args[1]
+        self.assertIn("RuntimeError", text)
+        self.assertIn("chat 42", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
