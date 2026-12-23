@@ -105,6 +105,11 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 - `/login` shows the per-source status card (`✅/❌`) with one-tap buttons; `/login -q` (Qobuz email+password), `/login -t` (Tidal OAuth device link), `/login -d` (Deezer ARL cookie)
 - Credentials are typed in chat, **deleted immediately** by the bot, passed to `music-login` via env (never argv/logs), and validated with a real catalog search before the source flips to ready
 
+**Access gate**
+
+- Anyone not on the allow-list (arriving via invite link **or** by finding the bot) must send the access password before they are authorized (default `bonkdj`, override with `ECHO_DUB_JOIN_PASSWORD`)
+- A pending invite token is stashed and redeemed only after the password is accepted; 5 wrong attempts → 10-minute lockout; `/disapprove`-revoked users cannot rejoin with the password
+
 ---
 
 ## Architecture
