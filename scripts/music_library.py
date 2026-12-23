@@ -40,12 +40,7 @@ EXTS = (".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".wav")
 SCAN_SOURCES = ("qobuz", "tidal", "deezer", "orpheus")
 
 
-def connect(db_path: str = DB_PATH) -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
+SCHEMA = """
         CREATE TABLE IF NOT EXISTS tracks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             norm_key TEXT NOT NULL DEFAULT '',
@@ -78,7 +73,27 @@ def connect(db_path: str = DB_PATH) -> sqlite3.Connection:
             PRIMARY KEY (chat_id, key)
         );
         """
-    )
+
+
+def connect(db_path: str = DB_PATH) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=15)
+    conn.row_factory = sqlite3.Row
+    # Parallel music-library processes (post-download jobs) must serialize
+    # politely: busy_timeout makes every statement wait instead of failing
+    # fast, and WAL (best effort — the first transition needs a brief
+    # exclusive lock) keeps readers and writers from blocking each other.
+    conn.execute("PRAGMA busy_timeout=15000")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.DatabaseError:
+        pass
+    # Create the schema only when missing — read paths skip DDL entirely.
+    known = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks'"
+    ).fetchone()
+    if not known:
+        conn.executescript(SCHEMA)
     return conn
 
 
@@ -187,6 +202,8 @@ def add_track(
 ) -> int:
     """Upsert a file into the index; log a delivery when chat_id is given."""
     path = os.path.abspath(path)
+    if os.path.isdir(path):
+        raise IsADirectoryError(path)
     if not os.path.exists(path):
         raise FileNotFoundError(path)
     row = _row_from_path(path, source, url, job_title)
@@ -423,4 +440,18 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    try:
+        rc = main(sys.argv)
+    except FileNotFoundError as exc:
+        print(f"music-library: file not found: {exc}", file=sys.stderr)
+        rc = 2
+    except IsADirectoryError as exc:
+        print(f"music-library: not a file: {exc}", file=sys.stderr)
+        rc = 2
+    except PermissionError as exc:
+        print(f"music-library: permission denied: {exc}", file=sys.stderr)
+        rc = 2
+    except sqlite3.DatabaseError as exc:
+        print(f"music-library: database error: {exc}", file=sys.stderr)
+        rc = 3
+    raise SystemExit(rc)
