@@ -260,6 +260,7 @@ def build_compact_help_text(*, can_manage: bool = False) -> str:
     """Short overview when DevTools is OFF (see /settings)."""
     lines = [
         "/dl - download FLAC (URL or \"Artist - Title\")",
+        "/login - connect Qobuz / Tidal / Deezer (-q -t -d)",
         "/queue · /settings · /start",
     ]
     if can_manage:
@@ -2022,6 +2023,331 @@ async def queue_any_link_dl(
         url=str(winner["url"]),
         status_message=note,
     )
+
+
+# ---------------------------------------------------------------- /login
+LOGIN_SESSION_TTL_SEC = 600
+MUSIC_LOGIN_BIN = os.getenv("ECHO_DUB_MUSIC_LOGIN", "/usr/local/bin/music-login")
+LOGIN_SOURCE_LABELS = (
+    ("qobuz", "🎵 Qobuz"),
+    ("tidal", "🌊 Tidal"),
+    ("deezer", "🎧 Deezer"),
+)
+LOGIN_SESSIONS: dict[int, dict] = {}
+
+LOGIN_PROMPTS = {
+    "qobuz": (
+        "🎵 Qobuz login\n\n"
+        "Send your Qobuz email now — I delete it right after saving.\n"
+        "✖️ /login cancel"
+    ),
+    "deezer": (
+        "🎧 Deezer login\n\n"
+        "1. Log in at deezer.com\n"
+        "2. DevTools → Application → Cookies → deezer.com\n"
+        "3. Copy the value of the arl cookie and paste it here.\n\n"
+        "I delete the message right after saving.\n"
+        "✖️ /login cancel"
+    ),
+}
+
+
+def prune_login_sessions(now: int | None = None) -> None:
+    now = int(now if now is not None else time.time())
+    for chat_id in [
+        chat
+        for chat, session in LOGIN_SESSIONS.items()
+        if now - int(session.get("ts", 0)) > LOGIN_SESSION_TTL_SEC
+    ]:
+        LOGIN_SESSIONS.pop(chat_id, None)
+
+
+def start_login_session(chat_id: int, service: str, step: str) -> None:
+    prune_login_sessions()
+    LOGIN_SESSIONS[chat_id] = {"service": service, "step": step, "data": {}, "ts": int(time.time())}
+
+
+def read_streamrip_ready_sources() -> set[str]:
+    try:
+        with open(str(streamrip_manager.READY_FILE), "r", encoding="utf-8") as f:
+            return {source for source in f.read().split() if source}
+    except OSError:
+        return set()
+
+
+def build_login_card(ready: set[str] | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    ready = ready if ready is not None else read_streamrip_ready_sources()
+    lines = ["🔑 Sources"]
+    for source, label in LOGIN_SOURCE_LABELS:
+        mark = "✅" if source in ready else "❌"
+        note = "ready" if source in ready else "not logged in"
+        lines.append(f"{mark} {label} — {note}")
+    rows = [
+        [
+            InlineKeyboardButton(label, callback_data=f"login:{source}")
+            for source, label in LOGIN_SOURCE_LABELS
+        ],
+        [InlineKeyboardButton("🔄 Refresh", callback_data="login:refresh")],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def login_line(lines: list[str], prefix: str) -> str:
+    for line in lines:
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    return ""
+
+
+async def run_music_login(
+    args: list[str], env_extra: dict | None = None
+) -> tuple[int, list[str]]:
+    """Run music-login and capture its protocol lines. Secrets go via env only."""
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            MUSIC_LOGIN_BIN,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+    except (OSError, ValueError):
+        return 127, []
+    lines: list[str] = []
+    try:
+        while True:
+            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=600)
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                lines.append(line)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return 124, lines
+    rc = await proc.wait()
+    return rc, lines
+
+
+async def delete_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Remove a credential message from the chat (best effort)."""
+    try:
+        await context.bot.delete_message(
+            chat_id=update.effective_chat.id, message_id=update.message.message_id
+        )
+    except Exception:
+        pass
+
+
+def _ready_set_from_line(ready_line: str) -> set[str] | None:
+    if not ready_line:
+        return None
+    return {part for part in ready_line.split(",") if part}
+
+
+async def finish_password_login(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, service: str
+) -> None:
+    """Run music-login for qobuz/deezer and refresh the status card."""
+    session = LOGIN_SESSIONS.pop(update.effective_chat.id, None) or {}
+    data = session.get("data") or {}
+    env_extra = (
+        {"QOBUZ_EMAIL": data.get("email", ""), "QOBUZ_PASSWORD": data.get("password", "")}
+        if service == "qobuz"
+        else {"DEEZER_ARL": data.get("arl", "")}
+    )
+    status = await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"⏳ Saving & validating {service.capitalize()}…",
+    )
+    rc, lines = await run_music_login([service], env_extra=env_extra)
+    result = login_line(lines, "RESULT ")
+    ready = _ready_set_from_line(login_line(lines, "READY "))
+    card_text, card_kb = build_login_card(ready)
+    if rc == 0 and result == "ready":
+        await safe_edit(
+            status,
+            f"✅ {service.capitalize()} is ready — /dl is live for it.\n\n{card_text}",
+            reply_markup=card_kb,
+        )
+    else:
+        await safe_edit(
+            status,
+            f"❌ {service.capitalize()} login failed (wrong credentials or app config).\n\n{card_text}",
+            reply_markup=card_kb,
+        )
+
+
+async def run_tidal_device_login(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, status
+) -> None:
+    """Tidal OAuth device flow: button with the login link, then poll."""
+    chat_id = update.effective_chat.id
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            MUSIC_LOGIN_BIN,
+            "tidal",
+            "device",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=dict(os.environ),
+        )
+    except (OSError, ValueError):
+        await safe_edit(status, "❌ music-login is not installed on the server.")
+        return
+    lines: list[str] = []
+    url_sent = False
+    while True:
+        try:
+            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=640)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            await safe_edit(status, "⌛ Tidal login timed out. /login -t to retry.")
+            return
+        if not raw:
+            break
+        line = raw.decode("utf-8", "replace").strip()
+        if not line:
+            continue
+        lines.append(line)
+        if line.startswith("LOGIN_URL ") and not url_sent:
+            url_sent = True
+            url = line.split(" ", 1)[1].strip()
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="🌊 Approve Tidal access in the browser (valid a few minutes):",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("🔗 Log in at Tidal", url=url)]]
+                    ),
+                )
+            except Exception:
+                pass
+            await safe_edit(status, "⏳ Waiting for Tidal approval…")
+    rc = await proc.wait()
+    result = login_line(lines, "RESULT ")
+    ready = _ready_set_from_line(login_line(lines, "READY "))
+    card_text, card_kb = build_login_card(ready)
+    if rc == 0 and result == "ready":
+        await safe_edit(status, f"✅ Tidal is ready — /dl is live for it.\n\n{card_text}", reply_markup=card_kb)
+    elif result == "timeout":
+        await safe_edit(status, "⌛ Tidal login timed out. /login -t to retry.")
+    else:
+        await safe_edit(status, f"❌ Tidal login failed.\n\n{card_text}", reply_markup=card_kb)
+
+
+async def handle_login_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """Intercept credential input while a /login session is active."""
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if chat_id is None:
+        return False
+    prune_login_sessions()
+    session = LOGIN_SESSIONS.get(chat_id)
+    if not session:
+        return False
+    lowered = text.strip().lower()
+    if lowered in ("cancel", "/cancel", "✖️ cancel"):
+        LOGIN_SESSIONS.pop(chat_id, None)
+        await update.message.reply_text("Login cancelled.")
+        return True
+    service = session.get("service")
+    if service == "qobuz" and session.get("step") == "email":
+        value = text.strip()
+        if " " in value or "@" not in value:
+            await update.message.reply_text(
+                "That doesn't look like an email. Send your Qobuz email, or ✖️ /login cancel."
+            )
+            return True
+        session["data"]["email"] = value
+        session["step"] = "password"
+        session["ts"] = int(time.time())
+        await delete_user_message(update, context)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="🔒 Got it. Now send your Qobuz password — deleted immediately after saving.\n✖️ /login cancel",
+        )
+        return True
+    if service == "qobuz" and session.get("step") == "password":
+        session["data"]["password"] = text.strip()
+        await delete_user_message(update, context)
+        await finish_password_login(update, context, "qobuz")
+        return True
+    if service == "deezer" and session.get("step") == "arl":
+        session["data"]["arl"] = text.strip()
+        await delete_user_message(update, context)
+        await finish_password_login(update, context, "deezer")
+        return True
+    return False
+
+
+async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    await maybe_send_id_once(update)
+    if not is_allowed(update):
+        await update.message.reply_text("Not authorized.")
+        return
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    flag = (args[0].lower() if args else "").lstrip("-")
+    prune_login_sessions()
+    if flag in ("q", "qobuz"):
+        start_login_session(chat_id, "qobuz", "email")
+        await update.message.reply_text(LOGIN_PROMPTS["qobuz"])
+        return
+    if flag in ("d", "deezer"):
+        start_login_session(chat_id, "deezer", "arl")
+        await update.message.reply_text(LOGIN_PROMPTS["deezer"])
+        return
+    if flag in ("t", "tidal"):
+        status = await update.message.reply_text("🌊 Tidal login — preparing device code…")
+        await run_tidal_device_login(update, context, status)
+        return
+    if flag == "cancel":
+        LOGIN_SESSIONS.pop(chat_id, None)
+        await update.message.reply_text("Login cancelled.")
+        return
+    card_text, card_kb = build_login_card()
+    await update.message.reply_text(card_text, reply_markup=card_kb)
+
+
+async def handle_login_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> bool:
+    """Buttons for the /login card. Returns True when the callback was handled."""
+    q = update.callback_query
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if chat_id is None:
+        return False
+    if action == "cancel":
+        LOGIN_SESSIONS.pop(chat_id, None)
+        await q.answer("Cancelled.")
+        await q.edit_message_text("Login cancelled.")
+        return True
+    if action == "refresh":
+        await q.answer("Validating…")
+        status = await q.edit_message_text("🔄 Validating sources…")
+        rc, lines = await run_music_login(["status"])
+        ready = _ready_set_from_line(login_line(lines, "READY "))
+        card_text, card_kb = build_login_card(ready)
+        await safe_edit(status, card_text, reply_markup=card_kb)
+        return True
+    if action in ("qobuz", "tidal", "deezer"):
+        await q.answer()
+        if action == "tidal":
+            try:
+                status = await q.edit_message_text("🌊 Tidal login — preparing device code…")
+            except Exception:
+                status = await context.bot.send_message(chat_id=chat_id, text="🌊 Tidal login — preparing device code…")
+            await run_tidal_device_login(update, context, status)
+        else:
+            start_login_session(chat_id, action, "email" if action == "qobuz" else "arl")
+            await q.edit_message_text(LOGIN_PROMPTS[action])
+        return True
+    return False
 
 
 def clear_reply_keyboard():
@@ -5247,6 +5573,9 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             reply_markup=build_spek_settings_keyboard(),
         )
         return
+    if data.startswith("login:"):
+        if await handle_login_callback(update, context, data.split(":", 1)[1]):
+            return
     if data in ("conv:on", "conv:off"):
         if not read_devtools_pref():
             await q.answer(
@@ -5839,6 +6168,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.startswith("\\/"):
         text = text[1:]
     lowered = text.lower()
+    if await handle_login_text(update, context, text):
+        return
     if lowered == "/refreshui":
         await refreshui_cmd(update, context)
         return
@@ -6224,6 +6555,7 @@ async def main():
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(CommandHandler("login", login_cmd))
     app.add_handler(CommandHandler("id", show_id))
     app.add_handler(CommandHandler("user", show_id))
     app.add_handler(CommandHandler("restart", restart_cmd))
