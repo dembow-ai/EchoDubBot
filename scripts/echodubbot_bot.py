@@ -631,18 +631,27 @@ def pick_orpheus_dl_match(
     *,
     query_artist: str,
     query_title: str,
-) -> tuple[dict | None, list[dict], list[dict]]:
+) -> tuple[dict | None, list[dict], list[dict], list[dict]]:
     """
-    Prefer Tidal on dual 100% matches. Returns (winner, tidal_rows, deezer_rows).
+    Check Tidal, Qobuz and Deezer; prefer Tidal, then Qobuz, then Deezer on
+    multi-source 100% matches. Returns (winner, tidal_rows, qobuz_rows, deezer_rows).
     """
     services = payload.get("services") or {}
     tidal_rows = list(services.get("tidal") or [])
+    qobuz_rows = list(services.get("qobuz") or [])
     deezer_rows = (
         list(services.get("deezer") or []) if deezer_lossless_ready() else []
     )
     tidal_hits = [
         row
         for row in tidal_rows
+        if is_100_percent_catalog_match(
+            query_artist=query_artist, query_title=query_title, candidate=row
+        )
+    ]
+    qobuz_hits = [
+        row
+        for row in qobuz_rows
         if is_100_percent_catalog_match(
             query_artist=query_artist, query_title=query_title, candidate=row
         )
@@ -657,12 +666,18 @@ def pick_orpheus_dl_match(
     winner = next(
         (
             hit
-            for hit in tidal_hits + deezer_hits
+            for hit in tidal_hits + qobuz_hits + deezer_hits
             if streamrip_manager.ready_for_url(hit.get("url") or "")
         ),
-        tidal_hits[0] if tidal_hits else (deezer_hits[0] if deezer_hits else None),
+        tidal_hits[0]
+        if tidal_hits
+        else (
+            qobuz_hits[0]
+            if qobuz_hits
+            else (deezer_hits[0] if deezer_hits else None)
+        ),
     )
-    return winner, tidal_rows, deezer_rows
+    return winner, tidal_rows, qobuz_rows, deezer_rows
 
 def verified_resolver_query(
     resolution: dict | None, artist: str, title: str
@@ -695,14 +710,19 @@ def flatten_orpheus_candidates(
     tidal_rows: list[dict],
     deezer_rows: list[dict],
     *,
+    qobuz_rows: list[dict] | None = None,
     max_total: int = ORPHEUS_CANDIDATE_BUTTON_MAX,
     max_per_service: int = ORPHEUS_CANDIDATE_PER_SERVICE,
 ) -> list[dict]:
-    """Build a flat candidate list for buttons (Tidal then Deezer), URLs required."""
+    """Build a flat candidate list for buttons (Tidal, Qobuz, then Deezer), URLs required."""
     if not deezer_lossless_ready():
         deezer_rows = []
     out: list[dict] = []
-    for service, rows in (("tidal", tidal_rows), ("deezer", deezer_rows)):
+    for service, rows in (
+        ("tidal", tidal_rows),
+        ("qobuz", qobuz_rows or []),
+        ("deezer", deezer_rows),
+    ):
         taken = 0
         for row in rows or []:
             url = (row.get("url") or "").strip()
@@ -802,6 +822,7 @@ def format_orpheus_candidates_reply(
     artist: str,
     title: str,
     tidal_rows: list[dict],
+    qobuz_rows: list[dict] | None = None,
     deezer_rows: list[dict],
     errors: dict | None = None,
     max_per_service: int = ORPHEUS_CANDIDATE_PER_SERVICE,
@@ -817,7 +838,11 @@ def format_orpheus_candidates_reply(
         "Copy a URL, then /dl <url>.",
         "",
     ]
-    for service, rows in (("Tidal", tidal_rows), ("Deezer", deezer_rows)):
+    for service, rows in (
+        ("Tidal", tidal_rows),
+        ("Qobuz", qobuz_rows or []),
+        ("Deezer", deezer_rows),
+    ):
         lines.append(f"{service}:")
         shown = rows[:max_per_service]
         if not shown:
@@ -1839,7 +1864,6 @@ async def queue_spotify_dl(
         return 1
     note = await update.message.reply_text("🔎 Resolving Spotify…")
     result = await asyncio.to_thread(track_resolver.resolve, url)
-    source, download_url = streamrip_manager.download_url_for_result(result)
     spotify = result.get("spotify") or {}
     label = " - ".join(
         part
@@ -1849,32 +1873,35 @@ async def queue_spotify_dl(
         )
         if part
     )
+    # Check all three sources (Tidal, Qobuz, Deezer) first; the ISRC-verified
+    # resolver store_ids are the fallback when the catalog has no exact match.
+    measure_artist = str(result.get("artist") or spotify.get("artist") or "").strip()
+    measure_title = str(result.get("title") or spotify.get("title") or "").strip()
+    if measure_artist and measure_title:
+        try:
+            payload = await run_orpheus_catalog_search(
+                f"{measure_artist} {measure_title}", kind="track", limit=8
+            )
+            winner, *_ = pick_orpheus_dl_match(
+                payload,
+                query_artist=measure_artist,
+                query_title=measure_title,
+            )
+        except Exception:
+            winner = None
+        if winner and winner.get("url"):
+            service = (winner.get("service") or "Tidal").capitalize()
+            await safe_edit(note, f"Spotify → {service} · {label or title or 'track'}")
+            return await queue_lossless_dl(
+                update,
+                context,
+                title=label or title,
+                url=str(winner["url"]),
+                status_message=note,
+            )
+    source, download_url = streamrip_manager.download_url_for_result(result)
     if not download_url:
         known = label or title or "that Spotify link"
-        measure_artist = str(result.get("artist") or spotify.get("artist") or "").strip()
-        measure_title = str(result.get("title") or spotify.get("title") or "").strip()
-        if measure_artist and measure_title:
-            try:
-                payload = await run_orpheus_catalog_search(
-                    f"{measure_artist} {measure_title}", kind="track", limit=8
-                )
-                winner, _, _ = pick_orpheus_dl_match(
-                    payload,
-                    query_artist=measure_artist,
-                    query_title=measure_title,
-                )
-            except Exception:
-                winner = None
-            if winner and winner.get("url"):
-                service = (winner.get("service") or "Tidal").capitalize()
-                await safe_edit(note, f"Spotify → {service} · {known}")
-                return await queue_lossless_dl(
-                    update,
-                    context,
-                    title=known,
-                    url=str(winner["url"]),
-                    status_message=note,
-                )
         try:
             links = await asyncio.to_thread(
                 track_resolver.purchase_links, measure_artist, measure_title
@@ -1996,7 +2023,7 @@ async def queue_any_link_dl(
     except Exception:
         payload = {}
     if payload:
-        winner, _, _ = pick_orpheus_dl_match(
+        winner, *_ = pick_orpheus_dl_match(
             payload, query_artist=artist, query_title=name
         )
     if not winner or not winner.get("url"):
@@ -3564,18 +3591,18 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             resolution = await resolver_task
         except Exception:  # Independent catalogs are advisory; Orpheus still works.
             pass
-    winner, tidal_rows, deezer_rows = pick_orpheus_dl_match(
+    winner, tidal_rows, qobuz_rows, deezer_rows = pick_orpheus_dl_match(
         payload, query_artist=artist, query_title=track_or_album
     )
     match_artist, match_title = verified_resolver_query(
         resolution, artist, track_or_album
     )
     if not winner and (match_artist, match_title) != (artist, track_or_album):
-        winner, _, _ = pick_orpheus_dl_match(
+        winner, *_ = pick_orpheus_dl_match(
             payload, query_artist=match_artist, query_title=match_title
         )
     if not winner:
-        flat = flatten_orpheus_candidates(tidal_rows, deezer_rows)
+        flat = flatten_orpheus_candidates(tidal_rows, deezer_rows, qobuz_rows=qobuz_rows)
         chat_id = update.effective_chat.id if update.effective_chat else ""
         token_rows = register_orpheus_candidate_picks(chat_id, flat) if flat else []
         kb = build_orpheus_candidates_keyboard(token_rows)
@@ -3584,6 +3611,7 @@ async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             artist=artist,
             title=track_or_album,
             tidal_rows=tidal_rows,
+            qobuz_rows=qobuz_rows,
             deezer_rows=deezer_rows,
             errors=payload.get("errors") if isinstance(payload, dict) else None,
             with_buttons=bool(kb),

@@ -95,7 +95,8 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 
 - URL hosts for `/dl`: Tidal, Deezer, Qobuz (whichever pass `music-streamrip-validate`)
 - **Any other music link works too** (Spotify album, Bandcamp track/album, Apple Music, YouTube, SoundCloud): `link_metadata.py` extracts artist/title keylessly (AI fallback via Inco/Fireworks), then the catalog search finds the lossless release on the three services
-- Text search: Tidal + Deezer; **exact** normalized match auto-queues (Tidal preferred if both); else tap a button
+- **All three sources are checked per link** — Tidal, Qobuz, Deezer (via `orpheus-search-json` + Qobuz module); multi-source matches prefer **Tidal → Qobuz → Deezer**, single-source matches use that source
+- Text search: exact normalized match auto-queues; else tap a result button (Tidal, Qobuz, Deezer)
 - `/dl` is **lossless-or-nothing** by default; a `320 kbps` toggle in `/settings` (state: `allow_lossy_320.state`) opts into lossy, and lossy deliveries are labeled `· 320 kbps (lossy)`
 - Delivery: ≤49 MB sent directly (sendAudio); >49 MB offered as an encrypted croc transfer with `[📦 Get file] [🔒 One-time code]` buttons
 

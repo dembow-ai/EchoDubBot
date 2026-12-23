@@ -37,7 +37,7 @@ def ready_for_url(url: str) -> bool:
 
 
 def download_url_for_result(result: dict) -> tuple[str, str]:
-    """Return (ready source, canonical URL) for a verified resolver result."""
+    """Return (ready source, canonical URL); prefer Tidal, then Qobuz, then Deezer."""
     ids = result.get("store_ids") or {}
     ready = ready_sources()
     templates = {
@@ -45,7 +45,7 @@ def download_url_for_result(result: dict) -> tuple[str, str]:
         "tidal": "https://tidal.com/browse/track/{}",
         "deezer": "https://www.deezer.com/track/{}",
     }
-    for source in ("qobuz", "tidal", "deezer"):
+    for source in ("tidal", "qobuz", "deezer"):
         store_id = str(ids.get(source) or "").strip()
         if source in ready and store_id:
             return source, templates[source].format(store_id)
