@@ -8,6 +8,16 @@ PROVIDER="${1:-}"
 MUSIC_HOME="${2:-}"
 MARKER="${3:-}"
 JOB_TITLE="${4:-}"
+JOB_URL="${5:-}"
+
+# Actual service for this job (drives same-source library dedup), derived from
+# the URL because the provider name alone is not the service.
+SERVICE="$PROVIDER"
+case "${JOB_URL,,}" in
+  *tidal.com*) SERVICE="tidal" ;;
+  *deezer.com*) SERVICE="deezer" ;;
+  *qobuz.com*) SERVICE="qobuz" ;;
+esac
 
 [[ -n "$PROVIDER" && -n "$MUSIC_HOME" && -n "$MARKER" ]] || exit 2
 [[ -f "$MARKER" ]] || exit 0
@@ -98,6 +108,16 @@ normalize_media_name() {
 find_existing_audio() {
   local title="${JOB_TITLE:-}"
   [[ -n "$title" ]] || return 1
+  # O(1) sqlite library index first, strictly same-source; fall back to a
+  # filesystem scan only when the index has nothing.
+  if [[ -x /usr/local/bin/music-library && -n "$SERVICE" ]]; then
+    local indexed
+    indexed="$(/usr/local/bin/music-library find "$title" --source "$SERVICE" 2>/dev/null || true)"
+    if [[ -n "$indexed" && -f "$indexed" ]]; then
+      printf "%s\n" "$indexed"
+      return 0
+    fi
+  fi
   MATCH_TITLE="$title" MATCH_ROOT="$ROOT" \
   /usr/bin/python3 - <<'PY'
 import os, re, sys
@@ -879,6 +899,15 @@ for idx in "${!CANDS[@]}"; do
       fi
       ;;
   esac
+  # Index the file for O(1) dedup and /history (re-sends log a delivery too).
+  if [[ -x /usr/local/bin/music-library ]]; then
+    /usr/local/bin/music-library add \
+      --path "$track" \
+      --source "$SERVICE" \
+      --url "$JOB_URL" \
+      --title "${JOB_TITLE:-}" \
+      --chat "${REQ_TRIM:-}" >/dev/null 2>&1 || true
+  fi
   tsize=$(stat -c%s "$track" 2>/dev/null || echo 0)
   fix_audio_metadata "$track"
   meta_text=""
