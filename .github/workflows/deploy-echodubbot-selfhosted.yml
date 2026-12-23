@@ -61,6 +61,7 @@ jobs:
             "scripts/vps-music/music-orpheus-dl:/usr/local/bin/music-orpheus-dl" \
             "scripts/vps-music/music-streamrip-dl:/usr/local/bin/music-streamrip-dl" \
             "scripts/vps-music/music-streamrip-validate:/usr/local/bin/music-streamrip-validate" \
+            "scripts/vps-music/music-login:/usr/local/bin/music-login" \
             "scripts/vps-music/streamrip-import-orpheus-config:/root/apps/streamrip/streamrip-import-orpheus-config" \
             "scripts/vps-music/music-playlist-dl:/usr/local/bin/music-playlist-dl" \
             "scripts/vps-music/music-tag-fix:/usr/local/bin/music-tag-fix" \

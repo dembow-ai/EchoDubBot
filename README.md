@@ -99,6 +99,11 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 - `/dl` is **lossless-or-nothing** by default; a `320 kbps` toggle in `/settings` (state: `allow_lossy_320.state`) opts into lossy, and lossy deliveries are labeled `· 320 kbps (lossy)`
 - Delivery: ≤49 MB sent directly (sendAudio); >49 MB offered as an encrypted croc transfer with `[📦 Get file] [🔒 One-time code]` buttons
 
+**`/login` notes**
+
+- `/login` shows the per-source status card (`✅/❌`) with one-tap buttons; `/login -q` (Qobuz email+password), `/login -t` (Tidal OAuth device link), `/login -d` (Deezer ARL cookie)
+- Credentials are typed in chat, **deleted immediately** by the bot, passed to `music-login` via env (never argv/logs), and validated with a real catalog search before the source flips to ready
+
 ---
 
 ## Architecture

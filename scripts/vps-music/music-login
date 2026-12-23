@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Interactive logins for the three download sources, headless.
+
+Usage (installed as /usr/local/bin/music-login):
+    music-login status
+    music-login qobuz          # env: QOBUZ_EMAIL, QOBUZ_PASSWORD
+    music-login deezer         # env: DEEZER_ARL
+    music-login tidal device   # OAuth device flow; prints LOGIN_URL, then RESULT
+
+Protocol on stdout (the bot parses these lines; never prints secrets):
+    STEP <text>            progress message
+    LOGIN_URL <url>        Tidal device-flow link the user must open
+    RESULT ready|failed|timeout
+    READY <csv of ready sources>
+
+Credentials always arrive via environment variables or the Tidal device flow,
+never argv, and are only ever written to streamrip's config.toml (mode 0600).
+After any write the shared validator regenerates the ready-sources file.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CONFIG_PATH = os.getenv(
+    "STREAMRIP_CONFIG", os.path.expanduser("~/.config/streamrip/config.toml")
+)
+READY_FILE = os.path.dirname(CONFIG_PATH) + "/available-sources"
+VALIDATOR = "/usr/local/bin/music-streamrip-validate"
+RIP = "/root/apps/streamrip/.venv/bin/rip"
+
+SEARCH_PROBE = "Daft Punk Get Lucky"
+
+# Public client constants shipped inside streamrip (client/tidal.py).
+TIDAL_CLIENT_ID = base64.b64decode("elU0WEhWVmtjMnREUG80dA==").decode("iso-8859-1")
+TIDAL_CLIENT_SECRET = base64.b64decode(
+    base64.b64decode(
+        "VkpLaERGcUpQcXZzUFZOQlY2dWtYVEptd2x2YnR0UDd3bE1scmM3MnNlND0="
+    ).decode("iso-8859-1")
+).decode("iso-8859-1")
+TIDAL_AUTH_URL = "https://auth.tidal.com/v1/oauth2"
+TIDAL_SCOPE = "r_usr+w_usr+w_sub"
+
+
+def step(message: str) -> None:
+    print(f"STEP {message}", flush=True)
+
+
+def _post_json(url: str, data: dict, auth_header: str | None = None) -> dict:
+    body = urllib.parse.urlencode(data).encode("utf-8")
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if auth_header:
+        headers["Authorization"] = auth_header
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _load_config():
+    try:
+        import tomlkit
+    except ImportError:
+        venv_python = "/root/apps/streamrip/.venv/bin/python"
+        if os.path.exists(venv_python):
+            os.execv(venv_python, [venv_python, __file__, *sys.argv[1:]])
+        raise
+    path = os.path.dirname(CONFIG_PATH)
+    if path:
+        os.makedirs(path, exist_ok=True)
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            document = tomlkit.parse(f.read())
+    else:
+        document = tomlkit.parse(
+            '[downloads]\nfolder = "/srv/music/orpheus"\n'
+            "[qobuz]\n[tidal]\n[deezer]\n"
+        )
+    return document
+
+
+def _save_config(document) -> None:
+    import tomlkit
+
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        f.write(tomlkit.dumps(document))
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+def _search_ok(source: str) -> bool:
+    """True when rip can actually search `source` with the current config."""
+    out = f"/tmp/music-login-{source}.json"
+    try:
+        os.remove(out)
+    except OSError:
+        pass
+    cmd = [
+        RIP, "--no-progress", "search", source, "track", SEARCH_PROBE,
+        "--num-results", "1", "--output-file", out,
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=45)
+        return os.path.exists(out) and os.path.getsize(out) > 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+
+
+def _regenerate_ready() -> set[str]:
+    if os.path.exists(VALIDATOR):
+        subprocess.run([VALIDATOR], capture_output=True, timeout=180)
+    try:
+        with open(READY_FILE, "r", encoding="utf-8") as f:
+            return {s for s in f.read().split() if s}
+    except OSError:
+        return set()
+
+
+def _finish(source: str) -> int:
+    ready = _regenerate_ready()
+    print(f"READY {','.join(sorted(ready))}", flush=True)
+    if source in ready:
+        print("RESULT ready", flush=True)
+        return 0
+    print("RESULT failed", flush=True)
+    return 1
+
+
+# ---------------------------------------------------------------- flows
+def login_status() -> int:
+    ready = _regenerate_ready()
+    print(f"READY {','.join(sorted(ready))}", flush=True)
+    return 0
+
+
+def login_qobuz() -> int:
+    email = os.getenv("QOBUZ_EMAIL", "").strip()
+    password = os.getenv("QOBUZ_PASSWORD", "")
+    if not email or not password:
+        print("missing QOBUZ_EMAIL/QOBUZ_PASSWORD", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 2
+    document = _load_config()
+    qobuz = document.setdefault("qobuz", {})
+    if not qobuz.get("app_id") or not qobuz.get("secrets"):
+        # Reuse the app credentials already configured for Orpheus, if any.
+        orpheus_settings = "/root/apps/orpheusdl/config/settings.json"
+        try:
+            with open(orpheus_settings, "r", encoding="utf-8") as f:
+                module = json.load(f).get("modules", {}).get("qobuz", {})
+            if module.get("app_id") and module.get("app_secret"):
+                qobuz["app_id"] = module["app_id"]
+                qobuz["secrets"] = [module["app_secret"]]
+        except (OSError, ValueError, TypeError):
+            pass
+    if not qobuz.get("app_id") or not qobuz.get("secrets"):
+        print("no Qobuz app_id/secrets available (run streamrip-import-orpheus-config)", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 2
+    qobuz["use_auth_token"] = False
+    qobuz["email_or_userid"] = email
+    qobuz["password_or_token"] = password
+    qobuz.setdefault("quality", 3)
+    _save_config(document)
+    step("Qobuz credentials saved; validating catalog access…")
+    return _finish("qobuz")
+
+
+def login_deezer() -> int:
+    arl = os.getenv("DEEZER_ARL", "").strip()
+    if not arl or not re.fullmatch(r"[0-9a-fA-F]{32,}", arl):
+        print("missing/invalid DEEZER_ARL", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 2
+    document = _load_config()
+    deezer = document.setdefault("deezer", {})
+    deezer["arl"] = arl
+    deezer.setdefault("quality", 2)
+    _save_config(document)
+    step("Deezer ARL saved; validating catalog access…")
+    return _finish("deezer")
+
+
+def login_tidal_device() -> int:
+    """Tidal OAuth device flow: print the link, poll, save tokens."""
+    basic = base64.b64encode(
+        f"{TIDAL_CLIENT_ID}:{TIDAL_CLIENT_SECRET}".encode("iso-8859-1")
+    ).decode("ascii")
+    auth_header = f"Basic {basic}"
+    try:
+        resp = _post_json(
+            f"{TIDAL_AUTH_URL}/device_authorization",
+            {"client_id": TIDAL_CLIENT_ID, "scope": TIDAL_SCOPE},
+            auth_header=auth_header,
+        )
+    except Exception as exc:
+        print(f"device authorization failed: {exc}", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 1
+    device_code = resp.get("deviceCode") or ""
+    verify_url = resp.get("verificationUriComplete") or resp.get("verificationUri") or ""
+    interval = int(resp.get("interval") or 5)
+    expires_in = int(resp.get("expiresIn") or 300)
+    if not device_code or not verify_url:
+        print(f"device authorization response missing fields: {resp}", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 1
+    print(f"LOGIN_URL {verify_url}", flush=True)
+    step(f"Waiting for Tidal login (expires in {max(1, expires_in // 60)} min)…")
+
+    deadline = time.time() + expires_in
+    payload: dict = {}
+    while time.time() < deadline:
+        time.sleep(interval)
+        try:
+            resp = _post_json(
+                f"{TIDAL_AUTH_URL}/token",
+                {
+                    "client_id": TIDAL_CLIENT_ID,
+                    "device_code": device_code,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "scope": TIDAL_SCOPE,
+                },
+                auth_header=auth_header,
+            )
+        except urllib.error.HTTPError as exc:
+            # 400 + sub_status 1002 == authorization_pending
+            try:
+                detail = json.loads(exc.read().decode("utf-8", "replace"))
+            except Exception:
+                detail = {}
+            if detail.get("sub_status") == 1002:
+                continue
+            print(f"token poll failed: {detail or exc}", file=sys.stderr)
+            print("RESULT failed", flush=True)
+            return 1
+        except Exception as exc:
+            print(f"token poll error: {exc}", file=sys.stderr)
+            time.sleep(interval)
+            continue
+        payload = resp
+        break
+
+    if not payload or not payload.get("access_token"):
+        print("RESULT timeout", flush=True)
+        return 3
+
+    document = _load_config()
+    tidal = document.setdefault("tidal", {})
+    user = payload.get("user") or {}
+    tidal["access_token"] = payload.get("access_token", "")
+    tidal["refresh_token"] = payload.get("refresh_token", "")
+    tidal["token_expiry"] = str(time.time() + float(payload.get("expires_in") or 0))
+    tidal["user_id"] = str(user.get("userId") or "")
+    tidal["country_code"] = str(user.get("countryCode") or "US")
+    tidal.setdefault("quality", 3)
+    _save_config(document)
+    step("Tidal tokens saved; validating catalog access…")
+    return _finish("tidal")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    mode = args[0] if args else "status"
+    if mode == "status":
+        return login_status()
+    if mode == "qobuz":
+        return login_qobuz()
+    if mode == "deezer":
+        return login_deezer()
+    if mode == "tidal" and args[1:2] == ["device"]:
+        return login_tidal_device()
+    print(
+        "usage: music-login [status | qobuz | deezer | tidal device]",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
