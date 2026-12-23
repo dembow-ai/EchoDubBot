@@ -2377,6 +2377,113 @@ async def handle_login_callback(update: Update, context: ContextTypes.DEFAULT_TY
     return False
 
 
+# ---------------------------------------------------------------- password gate
+# Users who are not on the allow-list (arriving via invite link or by finding the
+# bot's username) must send the access password before they are authorized.
+JOIN_PASSWORD = os.getenv("ECHO_DUB_JOIN_PASSWORD", "bonkdj")
+PASSWORD_AUTH_MAX_ATTEMPTS = int(os.getenv("ECHO_DUB_JOIN_PASSWORD_ATTEMPTS", "5"))
+PASSWORD_AUTH_LOCKOUT_SEC = int(os.getenv("ECHO_DUB_JOIN_PASSWORD_LOCKOUT", "600"))
+PRIVATE_GATE_PROMPT = (
+    "🔒 This bot is private.\n\n"
+    "Send the access password to continue."
+)
+PENDING_PASSWORD_AUTH: set[int] = set()
+PENDING_PASSWORD_INVITE: dict[int, str] = {}
+PASSWORD_ATTEMPTS: dict[int, dict] = {}
+
+
+def register_password_pending(chat_id: int, invite_token: str = "") -> None:
+    PENDING_PASSWORD_AUTH.add(int(chat_id))
+    if invite_token:
+        PENDING_PASSWORD_INVITE[int(chat_id)] = invite_token
+
+
+def clear_password_pending(chat_id: int) -> None:
+    PENDING_PASSWORD_AUTH.discard(int(chat_id))
+    PENDING_PASSWORD_INVITE.pop(int(chat_id), None)
+
+
+def password_lock_info(chat_id: int) -> dict:
+    return PASSWORD_ATTEMPTS.setdefault(int(chat_id), {"count": 0, "locked_until": 0})
+
+
+def grant_password_access(update: Update) -> tuple[str, bool]:
+    """Add the opener's Telegram user id to the bot-managed allow-list."""
+    user = update.effective_user
+    if not user:
+        return "Could not read your Telegram user id. Try again from the Telegram app.", False
+    uid = str(user.id)
+    if uid in read_invite_redeem_blocklist():
+        log_admin_action(update, "password_join", "denied", "revoked")
+        return (
+            "Your access was revoked. Ask a manager to clear your block "
+            "(/inviteallow) before joining again.",
+            False,
+        )
+    dyn = read_dynamic_allowed_ids()
+    dyn.add(uid)
+    write_dynamic_allowed_ids(dyn)
+    log_admin_action(update, "password_join", "success", "")
+    return "Access granted. Try /dl", True
+
+
+async def handle_password_auth(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
+) -> bool:
+    """Check a pending password gate. Returns True when the input was consumed."""
+    chat = update.effective_chat
+    if chat is None or chat.id not in PENDING_PASSWORD_AUTH:
+        return False
+    chat_id = chat.id
+    info = password_lock_info(chat_id)
+    now = int(time.time())
+    if int(info.get("locked_until") or 0) > now:
+        remaining = int(info["locked_until"]) - now
+        await update.message.reply_text(
+            f"🔒 Too many wrong attempts. Try again in {max(1, remaining // 60) + 1} min."
+        )
+        return True
+    if text.strip() == JOIN_PASSWORD:
+        PASSWORD_ATTEMPTS.pop(chat_id, None)
+        token = PENDING_PASSWORD_INVITE.pop(chat_id, "")
+        clear_password_pending(chat_id)
+        grant_msg, granted = grant_password_access(update)
+        manager = can_manage_allowed_users(update)
+        await update.message.reply_text(grant_msg, reply_markup=clear_reply_keyboard())
+        if not granted:
+            return True
+        if token:
+            invite_msg = redeem_invite_token(update, token) or ""
+            if invite_msg:
+                await update.message.reply_text(
+                    invite_msg, reply_markup=clear_reply_keyboard()
+                )
+        if chat.type == "private":
+            try:
+                await sync_commands_for_private_chat(context.application, chat_id, manager=manager)
+            except Exception:  # noqa: BLE001
+                pass
+            await update.message.reply_text(
+                "Home menu:",
+                reply_markup=build_member_home_keyboard(can_manage=manager),
+            )
+        return True
+    log_admin_action(update, "password_join", "denied", "")
+    info["count"] = int(info.get("count") or 0) + 1
+    if info["count"] >= PASSWORD_AUTH_MAX_ATTEMPTS:
+        info["locked_until"] = now + PASSWORD_AUTH_LOCKOUT_SEC
+        info["count"] = 0
+        await update.message.reply_text(
+            "🔒 Too many wrong attempts. Locked for 10 minutes."
+        )
+    else:
+        left = PASSWORD_AUTH_MAX_ATTEMPTS - info["count"]
+        await update.message.reply_text(
+            f"❌ Wrong password. Try again ({left} attempt{'' if left == 1 else 's'} left)."
+        )
+    return True
+
+
 def clear_reply_keyboard():
     """Hide the sticky reply keyboard under the chat input (client-side until sent)."""
     return ReplyKeyboardRemove()
@@ -3258,12 +3365,25 @@ async def sync_commands_for_private_chat(
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
-    invite_msg = ""
-    if context.args:
-        invite_msg = redeem_invite_token(update, context.args[0]) or ""
     chat = update.effective_chat
     user = update.effective_user
     manager = can_manage_allowed_users(update)
+    # Password gate: unauthorized users (invite link or username) must send the
+    # access password before any invite is redeemed or access is granted.
+    if chat and chat.type == "private" and not is_allowed(update):
+        invite_token = context.args[0] if context.args else ""
+        register_password_pending(chat.id, invite_token)
+        prompt = PRIVATE_GATE_PROMPT
+        if invite_token:
+            prompt = (
+                "🔒 This bot is private.\n\n"
+                "Send the access password to claim your invite."
+            )
+        await update.message.reply_text(prompt, reply_markup=clear_reply_keyboard())
+        return
+    invite_msg = ""
+    if context.args:
+        invite_msg = redeem_invite_token(update, context.args[0]) or ""
     if chat and chat.type == "private":
         cid = chat.id
         uid = str(user.id) if user else ""
@@ -6181,13 +6301,25 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
 
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if chat_id is not None and chat_id in PENDING_PASSWORD_AUTH:
+        if await handle_password_auth(update, context, update.message.text):
+            return
+
     await maybe_send_id_once(update)
 
     if not is_allowed(update):
-        await update.message.reply_text(
-            build_public_start_text(),
-            reply_markup=build_public_start_keyboard(),
-        )
+        if update.effective_chat and update.effective_chat.type == "private":
+            register_password_pending(update.effective_chat.id)
+            await update.message.reply_text(
+                PRIVATE_GATE_PROMPT,
+                reply_markup=clear_reply_keyboard(),
+            )
+        else:
+            await update.message.reply_text(
+                build_public_start_text(),
+                reply_markup=build_public_start_keyboard(),
+            )
         return
 
     text = update.message.text.strip()
