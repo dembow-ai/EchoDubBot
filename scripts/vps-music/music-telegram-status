@@ -18,10 +18,20 @@ TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 case "$ACTION" in
   edit)
     TEXT="${2:-Working…}"
-    curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
-      -d "chat_id=${CHAT_ID}" \
-      -d "message_id=${MESSAGE_ID}" \
-      --data-urlencode "text=${TEXT}" >/dev/null || true
+    RETRY="$(echo "${ECHO_DUB_RETRY_TOKEN:-}" | xargs)"
+    # Failure/status edits carry a 🔄 Retry button when the bot supplied a token.
+    if [[ -n "$RETRY" ]]; then
+      curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
+        -d "chat_id=${CHAT_ID}" \
+        -d "message_id=${MESSAGE_ID}" \
+        --data-urlencode "text=${TEXT}" \
+        --data-urlencode "reply_markup={\"inline_keyboard\":[[{\"text\":\"🔄 Retry\",\"callback_data\":\"rty:${RETRY}\"}]]}" >/dev/null || true
+    else
+      curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
+        -d "chat_id=${CHAT_ID}" \
+        -d "message_id=${MESSAGE_ID}" \
+        --data-urlencode "text=${TEXT}" >/dev/null || true
+    fi
     ;;
   delete)
     curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TOKEN}/deleteMessage" \

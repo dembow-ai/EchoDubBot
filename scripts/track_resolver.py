@@ -431,7 +431,29 @@ def parse_query(raw: str) -> tuple[str, str]:
     return "", raw
 
 
+RESOLVE_CACHE_TTL_SEC = 6 * 3600
+RESOLVE_CACHE_MAX = 512
+_RESOLVE_CACHE: dict[str, tuple[float, dict]] = {}
+
+
 def resolve(raw: str, threshold: float = 0.72) -> dict:
+    """resolve() with a small TTL cache; public catalog APIs are hit once per
+    distinct query per TTL window instead of on every paste."""
+    key = (raw or "").strip().lower()
+    if key:
+        hit = _RESOLVE_CACHE.get(key)
+        if hit and time.time() - hit[0] < RESOLVE_CACHE_TTL_SEC:
+            return hit[1]
+    out = _resolve_uncached(raw, threshold)
+    if key:
+        if len(_RESOLVE_CACHE) >= RESOLVE_CACHE_MAX:
+            oldest = min(_RESOLVE_CACHE, key=lambda k: _RESOLVE_CACHE[k][0])
+            _RESOLVE_CACHE.pop(oldest, None)
+        _RESOLVE_CACHE[key] = (time.time(), out)
+    return out
+
+
+def _resolve_uncached(raw: str, threshold: float = 0.72) -> dict:
     artist, title = parse_query(raw)
     results: list[dict] = []
     spotify: dict | None = None

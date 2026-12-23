@@ -1456,6 +1456,48 @@ def write_lossy320_pref(enabled: bool) -> None:
     os.replace(tmp, LOSSY_320_STATE_FILE)
 
 
+# Per-user preferences live in the sqlite prefs table; the legacy global state
+# files remain the fallback for chats that never toggled anything themselves.
+def read_user_pref(chat_id: int | str | None, key: str) -> str | None:
+    if chat_id is None:
+        return None
+    try:
+        return music_library.get_pref(chat_id, key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def read_pref_bool(chat_id: int | str | None, key: str, fallback_fn) -> bool:
+    value = read_user_pref(chat_id, key)
+    if value is None:
+        return bool(fallback_fn())
+    return value == "1"
+
+
+def write_user_pref(chat_id: int | str | None, key: str, value: str) -> None:
+    if chat_id is None:
+        return
+    try:
+        music_library.set_pref(chat_id, key, value)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def read_user_spek(chat_id: int | str | None) -> dict | None:
+    raw = read_user_pref(chat_id, "spek")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    merged = dict(read_spek_prefs())
+    merged.update({k: v for k, v in data.items() if k in merged})
+    return merged
+
+
 def read_delete_flac_pref() -> bool:
     """Remove .flac after successful AIFF conversion; state file wins over .env."""
     if os.path.isfile(DELETE_FLAC_STATE_FILE):
@@ -1560,9 +1602,9 @@ def update_spek_prefs(**kwargs) -> dict:
     return read_spek_prefs()
 
 
-def apply_spek_prefs_to_env(env: dict) -> None:
+def apply_spek_prefs_to_env(env: dict, spek: dict | None = None) -> None:
     """Export /settings Spek knobs for music-telegram-post-download → music-spek-spectrogram."""
-    prefs = read_spek_prefs()
+    prefs = spek or read_spek_prefs()
     env["ECHO_DUB_SPEK"] = "1" if prefs["enabled"] else "0"
     env["ECHO_DUB_SPEK_PALETTE"] = str(prefs["palette"])
     env["ECHO_DUB_SPEK_LOG"] = "1" if prefs["log"] else "0"
@@ -1614,7 +1656,7 @@ def subprocess_env_for_music_fetch(
         env["ALLOWED_CHAT_IDS"] = merged_csv
     else:
         env.pop("ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS", None)
-    apply_spek_prefs_to_env(env)
+    apply_spek_prefs_to_env(env, spek=read_user_spek(requester_chat_id))
     return env
 
 
@@ -1630,10 +1672,13 @@ def subprocess_env_for_orpheus_dl(
     env["MUSIC_CONVERT_AIFF"] = "0"
     env["MUSIC_DELETE_FLAC_AFTER_AIFF"] = "0"
     env["ECHO_DUB_PREVIEW_AFTER_AIFF_DELETE"] = "0"
-    env["SEND_DOWNLOAD_PREVIEW"] = "1" if read_preview_pref() else "0"
+    # Per-chat prefs (sqlite) with the global state files as fallback.
+    env["SEND_DOWNLOAD_PREVIEW"] = "1" if read_pref_bool(requester_chat_id, "preview", read_preview_pref) else "0"
     # Lossless-first: 0 (default) makes post-download refuse and delete any
     # lossy file; 1 only when the 320 kbps toggle in /settings is ON.
-    env["ECHO_DUB_ALLOW_LOSSY"] = "1" if read_lossy320_pref() else "0"
+    env["ECHO_DUB_ALLOW_LOSSY"] = "1" if read_pref_bool(requester_chat_id, "lossy320", read_lossy320_pref) else "0"
+    # Albums with many tracks are zipped into one delivery unless opted out.
+    env["ECHO_DUB_ALBUM_ZIP"] = "1" if read_pref_bool(requester_chat_id, "album_zip", lambda: True) else "0"
     env.pop("ECHO_DUB_TELEGRAM_CHAT_ID", None)
     if requester_chat_id is not None:
         env["ECHO_DUB_TELEGRAM_CHAT_ID"] = str(requester_chat_id)
@@ -1643,7 +1688,7 @@ def subprocess_env_for_orpheus_dl(
         env["ALLOWED_CHAT_IDS"] = merged_csv
     else:
         env.pop("ECHODUB_EFFECTIVE_ALLOWED_CHAT_IDS", None)
-    apply_spek_prefs_to_env(env)
+    apply_spek_prefs_to_env(env, spek=read_user_spek(requester_chat_id))
     return env
 
 
@@ -1706,6 +1751,11 @@ async def _queue_download_job(
         job_env["ECHO_DUB_STATUS_MESSAGE_ID"] = str(status.message_id)
     if update.effective_user:
         job_env["ECHO_DUB_REQUESTER_USER_ID"] = str(update.effective_user.id)
+    # Failure status messages carry a 🔄 Retry button via music-telegram-status.
+    retry_token = register_retry_token(
+        url, title, str(update.effective_chat.id) if update.effective_chat else ""
+    )
+    job_env["ECHO_DUB_RETRY_TOKEN"] = retry_token
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -2490,6 +2540,87 @@ async def handle_password_auth(
 HISTORY_PICK_TTL_SEC = 86400
 _HISTORY_PICK_BY_TOKEN: dict[str, dict] = {}
 
+# Retry tokens: failure status messages carry a 🔄 button that re-queues the
+# same URL. In-memory; a bot restart simply expires old buttons.
+RETRY_TTL_SEC = 7 * 86400
+_RETRY_BY_TOKEN: dict[str, dict] = {}
+
+
+def register_retry_token(url: str, title: str, chat_id: str) -> str:
+    now_ts = int(time.time())
+    for token in [
+        tok
+        for tok, payload in _RETRY_BY_TOKEN.items()
+        if now_ts - int(payload.get("ts") or 0) > RETRY_TTL_SEC
+    ]:
+        _RETRY_BY_TOKEN.pop(token, None)
+    token = secrets.token_urlsafe(8)
+    _RETRY_BY_TOKEN[token] = {
+        "url": (url or "").strip(),
+        "title": (title or "").strip(),
+        "chat_id": str(chat_id),
+        "ts": now_ts,
+    }
+    return token
+
+
+async def handle_retry_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, token: str
+) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    payload = _RETRY_BY_TOKEN.get(token or "")
+    if not payload or not payload.get("url"):
+        await q.answer("Expired — send /dl again.", show_alert=True)
+        return
+    if str(update.effective_chat.id) != str(payload.get("chat_id")):
+        await q.answer("Not your job.", show_alert=True)
+        return
+    await q.answer("Re-queuing…")
+    await queue_lossless_dl(
+        update,
+        context,
+        title=str(payload.get("title") or ""),
+        url=str(payload.get("url") or ""),
+    )
+
+
+# ---------------------------------------------------------------- error handler
+_ERROR_NOTIFY_COOLDOWN: dict[str, float] = {}
+
+
+async def on_bot_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unhandled exceptions and DM managers (rate-limited per error type)."""
+    err = context.error
+    try:
+        import traceback
+
+        tb = "".join(
+            traceback.format_exception(type(err), err, err.__traceback__)
+        )[-1500:]
+    except Exception:  # noqa: BLE001
+        tb = str(err)
+    print(f"echodubbot error: {tb}", flush=True)
+    key = type(err).__name__ if err is not None else "unknown"
+    now = time.time()
+    if now - _ERROR_NOTIFY_COOLDOWN.get(key, 0.0) < 300:
+        return
+    _ERROR_NOTIFY_COOLDOWN[key] = now
+    chat_desc = ""
+    try:
+        chat = getattr(update, "effective_chat", None)
+        if chat is not None:
+            chat_desc = f" in chat {chat.id}"
+    except Exception:  # noqa: BLE001
+        pass
+    text = f"⚠️ Bot error: {key}{chat_desc}\n{str(err)[:300]}"
+    for manager_id in USER_MANAGER_IDS:
+        try:
+            await context.bot.send_message(int(manager_id), text)
+        except Exception:  # noqa: BLE001
+            continue
+
 
 def register_history_picks(chat_id: str | int, rows: list[dict]) -> list[tuple[str, dict]]:
     """Map opaque tokens -> history rows for re-send buttons."""
@@ -2604,18 +2735,24 @@ def clear_reply_keyboard():
     return ReplyKeyboardRemove()
 
 
-def settings_body_text() -> str:
-    prev = read_preview_pref()
+def settings_body_text(chat_id: int | str | None = None) -> str:
+    prev = read_pref_bool(chat_id, "preview", read_preview_pref)
     dev = read_devtools_pref()
-    spek = read_spek_prefs()
+    spek = read_user_spek(chat_id) or read_spek_prefs()
+    lossy = read_pref_bool(chat_id, "lossy320", read_lossy320_pref)
+    album_zip = read_pref_bool(chat_id, "album_zip", lambda: True)
     scale = "log" if spek["log"] else "lin"
     roll = "rolloff" if spek["rolloff"] else "no-roll"
     size = "tg" if spek["size"] == "tg" else "hi"
     lines = [
         f"Preview: {'ON' if prev else 'OFF'} · DevTools: {'ON' if dev else 'OFF'}",
         (
-            f"320 kbps: {'ON' if read_lossy320_pref() else 'OFF'}"
-            f"{'' if read_lossy320_pref() else ' (lossless only)'}"
+            f"320 kbps: {'ON' if lossy else 'OFF'}"
+            f"{'' if lossy else ' (lossless only)'}"
+        ),
+        (
+            f"Album zip: {'ON' if album_zip else 'OFF'}"
+            f"{'' if album_zip else ' (individual files)'}"
         ),
         (
             f"Spek: {'ON' if spek['enabled'] else 'OFF'} · {spek['palette']} · "
@@ -2631,8 +2768,8 @@ def settings_body_text() -> str:
     return "\n".join(lines)
 
 
-def spek_settings_body_text() -> str:
-    spek = read_spek_prefs()
+def spek_settings_body_text(chat_id: int | str | None = None) -> str:
+    spek = read_user_spek(chat_id) or read_spek_prefs()
     return (
         "🎚 Spek (spectrogram)\n"
         f"Enabled: {'ON' if spek['enabled'] else 'OFF'}\n"
@@ -2644,12 +2781,13 @@ def spek_settings_body_text() -> str:
     )
 
 
-def build_settings_keyboard() -> InlineKeyboardMarkup:
+def build_settings_keyboard(chat_id: int | str | None = None) -> InlineKeyboardMarkup:
     conv_on = read_convert_pref()
-    prev_on = read_preview_pref()
+    prev_on = read_pref_bool(chat_id, "preview", read_preview_pref)
     delf_on = read_delete_flac_pref()
     dev_on = read_devtools_pref()
-    lossy_on = read_lossy320_pref()
+    lossy_on = read_pref_bool(chat_id, "lossy320", read_lossy320_pref)
+    azip_on = read_pref_bool(chat_id, "album_zip", lambda: True)
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -2672,6 +2810,16 @@ def build_settings_keyboard() -> InlineKeyboardMarkup:
             ),
         ],
         [
+            InlineKeyboardButton(
+                ("✅ " if azip_on else "○ ") + "Album zip ON",
+                callback_data="azip:on",
+            ),
+            InlineKeyboardButton(
+                ("✅ " if not azip_on else "○ ") + "Album zip OFF",
+                callback_data="azip:off",
+            ),
+        ],
+        [
             InlineKeyboardButton("🎚 Spek…", callback_data="spek:open"),
         ],
         [
@@ -2688,7 +2836,7 @@ def build_settings_keyboard() -> InlineKeyboardMarkup:
     # AIFF / delete-FLAC only apply to legacy music-fetch; /dl Orpheus forces them OFF.
     # Hide from the default member UI so the toggles match what /dl actually does.
     if dev_on:
-        rows[2:2] = [
+        rows[4:4] = [
             [
                 InlineKeyboardButton(
                     ("✅ " if conv_on else "○ ") + "AIFF ON",
@@ -2714,8 +2862,8 @@ def build_settings_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def build_spek_settings_keyboard() -> InlineKeyboardMarkup:
-    spek = read_spek_prefs()
+def build_spek_settings_keyboard(chat_id: int | str | None = None) -> InlineKeyboardMarkup:
+    spek = read_user_spek(chat_id) or read_spek_prefs()
     pal = spek["palette"]
     rows: list[list[InlineKeyboardButton]] = [
         [
@@ -3619,9 +3767,10 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         await update.message.reply_text("Not authorized.")
         return
+    chat_id = update.effective_chat.id if update.effective_chat else None
     await update.message.reply_text(
-        settings_body_text(),
-        reply_markup=build_settings_keyboard(),
+        settings_body_text(chat_id),
+        reply_markup=build_settings_keyboard(chat_id),
     )
 
 
@@ -5779,25 +5928,30 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     data = (q.data or "").strip()
     if data == "spek:open":
+        chat_id = update.effective_chat.id if update.effective_chat else None
         await q.answer()
         await q.edit_message_text(
-            text=spek_settings_body_text(),
-            reply_markup=build_spek_settings_keyboard(),
+            text=spek_settings_body_text(chat_id),
+            reply_markup=build_spek_settings_keyboard(chat_id),
         )
         return
     if data == "spek:back":
+        chat_id = update.effective_chat.id if update.effective_chat else None
         await q.answer()
         await q.edit_message_text(
-            text=settings_body_text(),
-            reply_markup=build_settings_keyboard(),
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
         )
         return
     if data in ("spek:on", "spek:off"):
-        update_spek_prefs(enabled=(data == "spek:on"))
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        spek = read_user_spek(chat_id) or read_spek_prefs()
+        spek["enabled"] = (data == "spek:on")
+        write_user_pref(chat_id, "spek", json.dumps(spek))
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=spek_settings_body_text(),
-            reply_markup=build_spek_settings_keyboard(),
+            text=spek_settings_body_text(chat_id),
+            reply_markup=build_spek_settings_keyboard(chat_id),
         )
         return
     if data.startswith("spek:pal:"):
@@ -5805,35 +5959,47 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if palette not in SPEK_PALETTES:
             await q.answer("Unknown palette.", show_alert=True)
             return
-        update_spek_prefs(palette=palette)
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        spek = read_user_spek(chat_id) or read_spek_prefs()
+        spek["palette"] = palette
+        write_user_pref(chat_id, "spek", json.dumps(spek))
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=spek_settings_body_text(),
-            reply_markup=build_spek_settings_keyboard(),
+            text=spek_settings_body_text(chat_id),
+            reply_markup=build_spek_settings_keyboard(chat_id),
         )
         return
     if data in ("spek:log:on", "spek:log:off"):
-        update_spek_prefs(log=(data == "spek:log:on"))
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        spek = read_user_spek(chat_id) or read_spek_prefs()
+        spek["log"] = (data == "spek:log:on")
+        write_user_pref(chat_id, "spek", json.dumps(spek))
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=spek_settings_body_text(),
-            reply_markup=build_spek_settings_keyboard(),
+            text=spek_settings_body_text(chat_id),
+            reply_markup=build_spek_settings_keyboard(chat_id),
         )
         return
     if data in ("spek:roll:on", "spek:roll:off"):
-        update_spek_prefs(rolloff=(data == "spek:roll:on"))
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        spek = read_user_spek(chat_id) or read_spek_prefs()
+        spek["rolloff"] = (data == "spek:roll:on")
+        write_user_pref(chat_id, "spek", json.dumps(spek))
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=spek_settings_body_text(),
-            reply_markup=build_spek_settings_keyboard(),
+            text=spek_settings_body_text(chat_id),
+            reply_markup=build_spek_settings_keyboard(chat_id),
         )
         return
     if data in ("spek:sz:tg", "spek:sz:hi"):
-        update_spek_prefs(size=data.rsplit(":", 1)[-1])
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        spek = read_user_spek(chat_id) or read_spek_prefs()
+        spek["size"] = data.rsplit(":", 1)[-1]
+        write_user_pref(chat_id, "spek", json.dumps(spek))
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=spek_settings_body_text(),
-            reply_markup=build_spek_settings_keyboard(),
+            text=spek_settings_body_text(chat_id),
+            reply_markup=build_spek_settings_keyboard(chat_id),
         )
         return
     if data.startswith("login:"):
@@ -5842,6 +6008,9 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if data.startswith("his:"):
         await handle_history_resend_callback(update, context, data.split(":", 1)[1])
         return
+    if data.startswith("rty:"):
+        await handle_retry_callback(update, context, data.split(":", 1)[1])
+        return
     if data in ("conv:on", "conv:off"):
         if not read_devtools_pref():
             await q.answer(
@@ -5849,25 +6018,36 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 show_alert=True,
             )
             return
+        chat_id = update.effective_chat.id if update.effective_chat else None
         write_convert_pref(data == "conv:on")
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=settings_body_text(),
-            reply_markup=build_settings_keyboard(),
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
         )
     elif data in ("prev:on", "prev:off"):
-        write_preview_pref(data == "prev:on")
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        write_user_pref(chat_id, "preview", "1" if data == "prev:on" else "0")
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=settings_body_text(),
-            reply_markup=build_settings_keyboard(),
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
         )
     elif data in ("lossy:on", "lossy:off"):
-        write_lossy320_pref(data == "lossy:on")
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        write_user_pref(chat_id, "lossy320", "1" if data == "lossy:on" else "0")
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=settings_body_text(),
-            reply_markup=build_settings_keyboard(),
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
+        )
+    elif data in ("azip:on", "azip:off"):
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        write_user_pref(chat_id, "album_zip", "1" if data == "azip:on" else "0")
+        await q.answer("Saved.")
+        await q.edit_message_text(
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
         )
     elif data in ("dfc:on", "dfc:off"):
         if not read_devtools_pref():
@@ -5876,18 +6056,20 @@ async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 show_alert=True,
             )
             return
+        chat_id = update.effective_chat.id if update.effective_chat else None
         write_delete_flac_pref(data == "dfc:on")
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=settings_body_text(),
-            reply_markup=build_settings_keyboard(),
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
         )
     elif data in ("devtools:on", "devtools:off"):
+        chat_id = update.effective_chat.id if update.effective_chat else None
         write_devtools_pref(data == "devtools:on")
         await q.answer("Saved.")
         await q.edit_message_text(
-            text=settings_body_text(),
-            reply_markup=build_settings_keyboard(),
+            text=settings_body_text(chat_id),
+            reply_markup=build_settings_keyboard(chat_id),
         )
         chat = update.effective_chat
         if chat and chat.type == "private":
@@ -6557,9 +6739,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status_cmd(update, context)
             return
         if name == "settings":
+            chat_id = update.effective_chat.id if update.effective_chat else None
             await update.message.reply_text(
-                settings_body_text(),
-                reply_markup=build_settings_keyboard(),
+                settings_body_text(chat_id),
+                reply_markup=build_settings_keyboard(chat_id),
             )
             return
         if name == "search_help":
@@ -6835,6 +7018,7 @@ async def main():
     app.add_handler(CommandHandler("settings", settings_cmd))
     app.add_handler(CommandHandler("login", login_cmd))
     app.add_handler(CommandHandler("history", history_cmd))
+    app.add_error_handler(on_bot_error)
     app.add_handler(CommandHandler("id", show_id))
     app.add_handler(CommandHandler("user", show_id))
     app.add_handler(CommandHandler("restart", restart_cmd))

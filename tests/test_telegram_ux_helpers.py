@@ -293,6 +293,7 @@ class TelegramUxHelperTests(unittest.TestCase):
             [
                 ["✅ Preview ON", "○ Preview OFF"],
                 ["○ 320 kbps ON", "✅ 320 kbps OFF"],
+                ["✅ Album zip ON", "○ Album zip OFF"],
                 ["🎚 Spek…"],
                 ["○ DevTools ON", "✅ DevTools OFF"],
                 ["🏠 Home"],
@@ -303,6 +304,7 @@ class TelegramUxHelperTests(unittest.TestCase):
             [
                 ["prev:on", "prev:off"],
                 ["lossy:on", "lossy:off"],
+                ["azip:on", "azip:off"],
                 ["spek:open"],
                 ["devtools:on", "devtools:off"],
                 ["home:home"],
@@ -333,10 +335,11 @@ class TelegramUxHelperTests(unittest.TestCase):
         self.assertIn("Del FLAC: OFF", text)
         self.assertIn("Spek: ON · magma · lin · no-roll · tg", text)
         self.assertEqual(labels[1], ["○ 320 kbps ON", "✅ 320 kbps OFF"])
-        self.assertIn("AIFF ON", labels[2][0])
-        self.assertIn("Del FLAC", labels[3][0])
-        self.assertIn("Spek", labels[4][0])
-        self.assertIn("DevTools", labels[5][0])
+        self.assertIn("Album zip", labels[2][0])
+        self.assertIn("Spek", labels[3][0])
+        self.assertIn("AIFF ON", labels[4][0])
+        self.assertIn("Del FLAC", labels[5][0])
+        self.assertIn("DevTools", labels[6][0])
         self.assertEqual(labels[-1], ["🏠 Home"])
 
     def test_spek_settings_panel_and_env_export(self):

@@ -70,9 +70,45 @@ def connect(db_path: str = DB_PATH) -> sqlite3.Connection:
             sent_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_deliveries_chat ON deliveries(chat_id, sent_at);
+        CREATE TABLE IF NOT EXISTS prefs (
+            chat_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (chat_id, key)
+        );
         """
     )
     return conn
+
+
+def get_pref(chat_id: str | int, key: str, db_path: str = DB_PATH) -> str | None:
+    """Per-chat preference value, or None when unset (caller applies fallback)."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT value FROM prefs WHERE chat_id = ? AND key = ?",
+            (str(chat_id), key),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row["value"] if row else None
+
+
+def set_pref(chat_id: str | int, key: str, value: str, db_path: str = DB_PATH) -> None:
+    conn = connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO prefs (chat_id, key, value, updated_at) VALUES (?,?,?,?)
+            ON CONFLICT(chat_id, key) DO UPDATE SET value=excluded.value,
+                updated_at=excluded.updated_at
+            """,
+            (str(chat_id), key, str(value), int(time.time())),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def norm(value: str) -> str:

@@ -26,9 +26,14 @@ ENV_FILE="/root/bots/echodubbot/.env"
 STATE_FILE="/root/bots/echodubbot/send_download_preview.state"
 
 enabled=0
-if [[ -f "$STATE_FILE" ]]; then
+# Per-job env (per-chat /settings pref) wins; the global state file is the
+# fallback for legacy jobs that never got an explicit value.
+PREVIEW_ENV="${SEND_DOWNLOAD_PREVIEW-}"
+if [[ "$PREVIEW_ENV" == "1" ]]; then
+  enabled=1
+elif [[ "$PREVIEW_ENV" != "0" && -f "$STATE_FILE" ]]; then
   [[ "$(tr -d "[:space:]" < "$STATE_FILE")" == "1" ]] && enabled=1
-else
+elif [[ "$PREVIEW_ENV" != "0" ]]; then
   [[ "${SEND_DOWNLOAD_PREVIEW:-0}" == "1" ]] && enabled=1
 fi
 [[ "$enabled" -eq 1 ]] || exit 3
@@ -305,9 +310,29 @@ fix_audio_metadata() {
 }
 
 # Compact track card for Telegram (tags + stream tech). Uses ffprobe only - already on PATH.
+# Short quality badge for the delivery caption, e.g. "FLAC · 24/96".
+audio_quality_badge() {
+  local f="$1" out="" codec="" bits="" rate="" badge=""
+  out="$(ffprobe -v error -select_streams a:0 \
+    -show_entries stream=codec_name,bits_per_raw_sample,bits_per_sample,sample_rate \
+    -of default=noprint_wrappers=1 "$f" 2>/dev/null || true)"
+  codec="$(printf "%s\n" "$out" | sed -n "s/^codec_name=//p" | head -1)"
+  bits="$(printf "%s\n" "$out" | sed -n -E "s/^(bits_per_raw_sample|bits_per_sample)=//p" | head -1)"
+  rate="$(printf "%s\n" "$out" | sed -n "s/^sample_rate=//p" | head -1)"
+  [[ -n "$codec" && "$codec" != "N/A" ]] && badge="$codec"
+  if [[ -n "$rate" && "$rate" != "N/A" && "$rate" =~ ^[0-9]+$ ]]; then
+    local khz=$(( rate / 1000 ))
+    if [[ -n "$bits" && "$bits" != "N/A" && "$bits" != "0" && "$bits" =~ ^[0-9]+$ ]]; then
+      badge="${badge:+$badge · }${bits}/${khz}kHz"
+    else
+      badge="${badge:+$badge · }${khz}kHz"
+    fi
+  fi
+  printf "%s" "$badge"
+}
+
 format_meta_card() {
-  local f="$1"
-  # Initialize every local - script runs under `set -u`.
+  local f="$1"  # Initialize every local - script runs under `set -u`.
   local artist="" title="" album="" date="" genre="" trackno="" label="" catalog=""
   local codec="" rate="" bits="" chans="" dur_s="" br_bps=""
   local dur_fmt="" rate_fmt="" bits_fmt="" br_fmt="" line="" tech=""
@@ -781,17 +806,33 @@ send_for_chat() {
     return 1
   fi
 
-  ensure_embedded_cover "$file"
-  write_audio_metadata "$file" "$base"
+  case "${file,,}" in
+    *.flac|*.mp3|*.m4a|*.aac|*.ogg|*.opus|*.aiff|*.wav)
+      ensure_embedded_cover "$file"
+      write_audio_metadata "$file" "$base"
+      ;;
+  esac
   local summary
   summary="$(printf '%s\n' "$meta_text" | sed -n '1p')"
   [[ -n "$summary" ]] || summary="$base"
   # Lossless-first policy: when the provider could only serve lossy, the
   # delivery must say so instead of passing a 320 off as lossless.
+  local quality="" mb=0
+  quality="$(audio_quality_badge "$file" || true)"
+  mb=$(( size / (1024 * 1024) ))
   case "${file,,}" in
-    *.flac|*.aiff|*.wav|*.alac) ;;
-    *) summary="$(printf '%s · 320 kbps (lossy)' "$summary")" ;;
+    *.flac|*.aiff|*.wav|*.alac)
+      [[ -n "$quality" ]] && summary="$(printf '%s · %s' "$summary" "$quality")"
+      ;;
+    *)
+      summary="$(printf '%s · 320 kbps (lossy)' "$summary")"
+      ;;
   esac
+  [[ "$size" -gt 0 ]] && summary="$(printf '%s · %s MB' "$summary" "$mb")"
+  # Telegram caption limit 1024 — keep the badge, drop it if we would overflow.
+  if [[ ${#summary} -gt 1000 ]]; then
+    summary="$(printf '%s' "${summary:0:997}...")"
+  fi
 
   local file_artist="" file_title=""
   file_artist="$(meta "$file" artist)"
@@ -883,33 +924,66 @@ IFS="," read -r -a id_arr <<< "$IDS"
 SENT=0
 OFFERED=0
 LOSSY_REFUSED=0
-for idx in "${!CANDS[@]}"; do
-  track="${CANDS[$idx]}"
-  tbase=$(basename "$track")
-  # Lossless-first: when the 320 kbps setting is OFF, a lossy file is refused
-  # and removed — the request is lossless or nothing.
+
+# Lossless-first pre-pass: when the 320 kbps setting is OFF, lossy files are
+# refused and removed before delivery — the request is lossless or nothing.
+FILTERED=()
+for track in "${CANDS[@]}"; do
+  tbase="$(basename "$track")"
   case "${track,,}" in
-    *.flac|*.aiff|*.wav) ;;
+    *.flac|*.aiff|*.wav) FILTERED+=("$track") ;;
     *)
-      if [[ "${ECHO_DUB_ALLOW_LOSSY:-0}" != "1" ]]; then
+      if [[ "${ECHO_DUB_ALLOW_LOSSY:-0}" == "1" ]]; then
+        FILTERED+=("$track")
+      else
         echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: refusing lossy $tbase (320 kbps disabled)"
         rm -f "$track"
         LOSSY_REFUSED=1
-        continue
       fi
       ;;
   esac
-  # Index the file for O(1) dedup and /history (re-sends log a delivery too).
-  if [[ -x /usr/local/bin/music-library ]]; then
-    /usr/local/bin/music-library add \
-      --path "$track" \
-      --source "$SERVICE" \
-      --url "$JOB_URL" \
-      --title "${JOB_TITLE:-}" \
-      --chat "${REQ_TRIM:-}" >/dev/null 2>&1 || true
+done
+if [[ ${#FILTERED[@]} -gt 0 ]]; then
+  CANDS=("${FILTERED[@]}")
+else
+  CANDS=()
+fi
+
+# Album zip: many individual tracks become one archive (≤49 MB sent directly,
+# larger offered via croc), unless the user opted out in /settings.
+if [[ "${ECHO_DUB_ALBUM_ZIP:-1}" == "1" && ${#CANDS[@]} -gt 10 ]]; then
+  ZIP_DIR="/srv/music/croc_tmp"
+  mkdir -p "$ZIP_DIR" 2>/dev/null || true
+  ZIP_BASE="$(printf "%s" "${JOB_TITLE:-album}" | tr -cs "A-Za-z0-9._-" "-" | sed "s/^-*//; s/-*$//")"
+  ZIP_PATH="$ZIP_DIR/$(date +%Y%m%d-%H%M%S)_${ZIP_BASE:-album}.zip"
+  if zip -q -j "$ZIP_PATH" "${CANDS[@]}" >/dev/null 2>&1 && [[ -s "$ZIP_PATH" ]]; then
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: zipping ${#CANDS[@]} tracks → $(basename "$ZIP_PATH")"
+    CANDS=("$ZIP_PATH")
+  else
+    rm -f "$ZIP_PATH" 2>/dev/null || true
   fi
+fi
+
+for idx in "${!CANDS[@]}"; do
+  track="${CANDS[$idx]}"
+  tbase=$(basename "$track")
+  # Index audio files for O(1) dedup and /history (re-sends log a delivery too).
+  case "${track,,}" in
+    *.flac|*.mp3|*.m4a|*.aac|*.ogg|*.opus|*.aiff|*.wav)
+      if [[ -x /usr/local/bin/music-library ]]; then
+        /usr/local/bin/music-library add \
+          --path "$track" \
+          --source "$SERVICE" \
+          --url "$JOB_URL" \
+          --title "${JOB_TITLE:-}" \
+          --chat "${REQ_TRIM:-}" >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
   tsize=$(stat -c%s "$track" 2>/dev/null || echo 0)
-  fix_audio_metadata "$track"
+  case "${track,,}" in
+    *.flac|*.mp3|*.m4a|*.aac|*.ogg|*.opus|*.aiff|*.wav) fix_audio_metadata "$track" ;;
+  esac
   meta_text=""
   if ! meta_text="$(format_meta_card "$track")"; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] telegram-preview: format_meta_card failed for $tbase" >&2

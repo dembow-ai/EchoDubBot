@@ -117,6 +117,15 @@ Managers also get invite / admin / `selftest`. DevTools ON unlocks rare operator
 - `/history` lists the chat's recent downloads with `↗️ n` buttons; tapping re-queues the original URL through the normal chain (streamrip dedups → existing copy is offered for re-send)
 - `music-library scan` bootstraps the index from existing `/srv/music` files; `music-library stats` shows per-source counts
 
+**Pro handling**
+
+- **Retry button**: download status messages carry `🔄 Retry` (callback `rty:`); pressing re-queues the exact same URL; tokens live 7 days in memory
+- **Quality badge**: every delivery caption shows `FLAC · 24/96 · 78 MB` (codec/bit depth/rate via ffprobe + size); lossy is labeled `320 kbps (lossy)`
+- **Per-user settings**: preview, 320 kbps, album zip and Spek knobs are per chat (sqlite `prefs` table); global state files remain the fallback. `/settings` shows and edits the *calling* chat's prefs
+- **Album zip**: >10 tracks are zipped into one archive by default (≤49 MB sent directly, larger offered via croc); opt out per chat with `Album zip OFF`
+- **Resolver cache**: `track_resolver.resolve` results are cached 6h per query (max 512 entries) so repeat pastes don't re-hit four public APIs
+- **Error handler**: unhandled exceptions are logged with traceback and DM'd to `USER_MANAGER_TELEGRAM_IDS` (rate-limited to one message per error type per 5 min)
+
 ---
 
 ## Architecture
