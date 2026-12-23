@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Search Tidal + Deezer via Orpheus sessions and emit JSON for EchoDubBot /dl.
+Search Tidal + Qobuz + Deezer via Orpheus sessions and emit JSON for EchoDubBot /dl.
 
 Usage:
   orpheus-search-json "Artist - Title" [kind] [limit]
@@ -45,6 +45,10 @@ def _url_for(service: str, kind: str, result_id: str) -> str:
         if kind == "album":
             return f"https://tidal.com/browse/album/{rid}"
         return f"https://tidal.com/browse/track/{rid}"
+    if service == "qobuz":
+        if kind == "album":
+            return f"https://play.qobuz.com/album/{rid}"
+        return f"https://play.qobuz.com/track/{rid}"
     if service == "deezer":
         if kind == "album":
             return f"https://www.deezer.com/album/{rid}"
@@ -97,10 +101,10 @@ def search(query: str, kind: str = "track", limit: int = 8) -> dict:
         DownloadTypeEnum.album if kind == "album" else DownloadTypeEnum.track
     )
     orpheus = Orpheus()
-    services: dict[str, list[dict]] = {"tidal": [], "deezer": []}
+    services: dict[str, list[dict]] = {"tidal": [], "qobuz": [], "deezer": []}
     errors: dict[str, str] = {}
 
-    for name in ("tidal", "deezer"):
+    for name in ("tidal", "qobuz", "deezer"):
         try:
             mod = orpheus.load_module(name)
             raw = mod.search(query_type, query, limit=limit) or []

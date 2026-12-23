@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BOT_PATH = ROOT / "scripts" / "echodubbot_bot.py"
 sys.path.insert(0, str(BOT_PATH.parent))
 
+import streamrip_manager  # noqa: E402
+
 
 class FakeButton:
     def __init__(self, text, callback_data=None, **kwargs):
@@ -177,7 +179,7 @@ class OrpheusDlQueryTests(unittest.TestCase):
                 ],
             }
         }
-        winner, _, _ = self.bot.pick_orpheus_dl_match(
+        winner, *_ = self.bot.pick_orpheus_dl_match(
             payload, query_artist="Daft Punk", query_title="Get Lucky"
         )
         self.assertIsNotNone(winner)
@@ -222,7 +224,7 @@ class OrpheusDlQueryTests(unittest.TestCase):
                 ],
             }
         }
-        winner, tidal_rows, deezer_rows = self.bot.pick_orpheus_dl_match(
+        winner, tidal_rows, qobuz_rows, deezer_rows = self.bot.pick_orpheus_dl_match(
             payload, query_artist="Daft Punk", query_title="Get Lucky"
         )
         self.assertIsNone(winner)
@@ -410,10 +412,91 @@ class DlResolverIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "ready_for_url",
             side_effect=lambda url: "deezer.com" in url,
         ):
-            winner, _, _ = self.bot.pick_orpheus_dl_match(
+            winner, _, _, _ = self.bot.pick_orpheus_dl_match(
                 payload, query_artist="Artist", query_title="Song"
             )
         self.assertEqual(winner["url"], "https://deezer.com/track/2")
+
+    def test_pick_checks_all_three_and_prefers_tidal_qobuz_deezer(self):
+        self.bot.DEEZER_LOSSLESS_READY = True
+        row = lambda svc, i: {  # noqa: E731
+            "title": "Song", "artist": "Artist", "artists": ["Artist"],
+            "url": f"https://{svc}.com/track/{i}",
+            "service": svc,
+        }
+        payload = {
+            "services": {
+                "tidal": [row("tidal", 1)],
+                "qobuz": [row("qobuz", 2)],
+                "deezer": [row("deezer", 3)],
+            }
+        }
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner, tidal_rows, qobuz_rows, deezer_rows = self.bot.pick_orpheus_dl_match(
+                payload, query_artist="Artist", query_title="Song"
+            )
+        # All three services were checked...
+        self.assertEqual(len(tidal_rows), 1)
+        self.assertEqual(len(qobuz_rows), 1)
+        self.assertEqual(len(deezer_rows), 1)
+        # ...and preference is Tidal, then Qobuz, then Deezer.
+        self.assertEqual(winner["service"], "tidal")
+
+    def test_pick_prefers_qobuz_when_tidal_absent(self):
+        self.bot.DEEZER_LOSSLESS_READY = True
+        payload = {
+            "services": {
+                "tidal": [],
+                "qobuz": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://play.qobuz.com/track/2", "service": "qobuz",
+                }],
+                "deezer": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://deezer.com/track/3", "service": "deezer",
+                }],
+            }
+        }
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner, *_ = self.bot.pick_orpheus_dl_match(
+                payload, query_artist="Artist", query_title="Song"
+            )
+        self.assertEqual(winner["service"], "qobuz")
+
+    def test_pick_uses_single_source_hit(self):
+        self.bot.DEEZER_LOSSLESS_READY = True
+        payload = {
+            "services": {
+                "tidal": [],
+                "qobuz": [],
+                "deezer": [{
+                    "title": "Song", "artist": "Artist", "artists": ["Artist"],
+                    "url": "https://deezer.com/track/3", "service": "deezer",
+                }],
+            }
+        }
+        winner, *_ = self.bot.pick_orpheus_dl_match(
+            payload, query_artist="Artist", query_title="Song"
+        )
+        self.assertEqual(winner["url"], "https://deezer.com/track/3")
+
+    def test_download_url_order_is_tidal_qobuz_deezer(self):
+        result = {"store_ids": {"tidal": "1", "qobuz": "2", "deezer": "3"}}
+        with mock.patch.object(
+            streamrip_manager, "ready_sources", return_value={"tidal", "qobuz", "deezer"}
+        ):
+            source, url = streamrip_manager.download_url_for_result(result)
+        self.assertEqual(source, "tidal")
+        self.assertEqual(url, "https://tidal.com/browse/track/1")
+        with mock.patch.object(
+            streamrip_manager, "ready_sources", return_value={"qobuz", "deezer"}
+        ):
+            source, url = streamrip_manager.download_url_for_result(result)
+        self.assertEqual(source, "qobuz")
 
     async def test_any_link_resolves_and_queues_lossless(self):
         note = mock.MagicMock()
