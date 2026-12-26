@@ -9,12 +9,13 @@ import link_metadata as lm
 
 BANDCAMP_ALBUM_HTML = (
     "<html><head><meta property='og:title' content='Isles, by Bicep'></head>"
-    "<script type=\"application/ld+json\">{\"@type\": \"MusicAlbum\", \"name\": \"Isles\", "
-    "\"byArtist\": {\"@type\": \"MusicGroup\", \"name\": \"Bicep\"}}</script></html>"
+    '<script type="application/ld+json">{"@type": "MusicAlbum", "name": "Isles", '
+    '"byArtist": {"@type": "MusicGroup", "name": "Bicep"}}</script></html>'
 )
 BANDCAMP_TRACK_HTML = (
-    "<html><script type=\"application/ld+json\">{\"@type\": \"MusicRecording\", \"name\": \"Atlas\", "
-    "\"byArtist\": {\"@type\": \"MusicGroup\", \"name\": \"Bicep\"}}</script></html>"
+    "<html>"
+    '<script type="application/ld+json">{"@type": "MusicRecording", "name": "Atlas", '
+    '"byArtist": {"@type": "MusicGroup", "name": "Bicep"}}</script></html>'
 )
 BANDCAMP_LEGACY_HTML = (
     "<html><script>var TralbumData = {\"artist\": \"Wraz.\", \"album_title\": \"Thump\", "

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from html import unescape as _html_unescape
 import urllib.parse
 import urllib.request
 
@@ -107,34 +108,67 @@ def _deezer(url: str) -> dict | None:
 def _bandcamp(url: str) -> dict | None:
     if "bandcamp.com" not in url.lower():
         return None
-    kind = "album" if re.search(r"/album/", url) else "track"
+    kind = "album" if re.search(r"/album/", url, re.I) else "track"
     html = _get_text(url)
     if not html:
         return None
     # 1) JSON-LD — current Bandcamp markup (MusicRecording=track, MusicAlbum=album).
+    #    Defensive on purpose: the block can be a bare object, a list, or wrap
+    #    entities in @graph; byArtist can be one object or a list; names can
+    #    carry HTML entities.
+    ld_result: dict | None = None
+    stack: list = []
     for block in re.findall(
         r'<script type="application/ld\+json">(.*?)</script>', html, re.S
     ):
+        parsed = None
         try:
-            data = json.loads(block)
+            parsed = json.loads(block)
         except ValueError:
+            try:
+                parsed = json.loads(_html_unescape(block))
+            except ValueError:
+                continue
+        stack.extend(parsed if isinstance(parsed, list) else [parsed])
+        graph_items = [
+            sub
+            for sub in stack
+            if isinstance(sub, dict) and isinstance(sub.get("@graph"), list)
+        ]
+        for graph in graph_items:
+            stack.extend(graph["@graph"])
+    ld_result: dict | None = None
+    for item in stack:
+        if not isinstance(item, dict):
             continue
-        ld_type = str(data.get("@type") or "")
+        ld_type = str(item.get("@type") or "")
         if ld_type not in ("MusicRecording", "MusicAlbum"):
             continue
-        artist_obj = data.get("byArtist") or {}
-        artist = (
-            str(artist_obj.get("name") or "").strip()
-            if isinstance(artist_obj, dict)
-            else str(artist_obj).strip()
-        )
-        title = _clean(str(data.get("name") or ""))
-        if title:
-            return {
-                "artist": _clean(artist),
-                "title": title,
-                "kind": "album" if ld_type == "MusicAlbum" else "track",
-            }
+        by = item.get("byArtist")
+        if isinstance(by, list):
+            artist = ", ".join(
+                _html_unescape(str(part.get("name") or "")).strip()
+                for part in by
+                if isinstance(part, dict) and part.get("name")
+            )
+        elif isinstance(by, dict):
+            artist = _html_unescape(str(by.get("name") or "")).strip()
+        else:
+            artist = _html_unescape(str(by or "")).strip()
+        title = _clean(_html_unescape(str(item.get("name") or "")))
+        if not title:
+            continue
+        if title.lower() in ("page not found", "not found"):
+            return None
+        ld_result = {
+            "artist": _clean(artist),
+            "title": title,
+            "kind": "album" if ld_type == "MusicAlbum" else "track",
+        }
+        if ld_result["artist"]:
+            return ld_result
+        # Title without an artist: keep it, source the artist from og below.
+        break
     # 2) Legacy TralbumData blob.
     match = re.search(r"var TralbumData = (.*?);\s*</script>", html, re.S)
     blob = match.group(1) if match else html
@@ -142,17 +176,24 @@ def _bandcamp(url: str) -> dict | None:
     title_m = (BC_ALBUM_TITLE if kind == "album" else BC_TRACK_TITLE).search(blob)
     artist = _unescape(artist_m.group(1)) if artist_m else ""
     title = _unescape(title_m.group(1)) if title_m else ""
-    # 3) og:title fallback ("Title, by Artist" or "Artist - Title").
+    # 3) og:title fallback ("Title, by Artist" / "Artist - Title" / dashes).
+    if not title and ld_result:
+        title = ld_result["title"]
+        kind = ld_result["kind"]
     if not title:
         og = OG_TITLE.search(html)
         if og:
             raw = _clean(og.group(1))
+            if raw.lower() in ("page not found", "not found"):
+                return None
             if ", by " in raw:
                 title, _, artist = raw.rpartition(", by ")
                 title = _clean(title)
                 artist = _clean(artist)
-            elif " - " in raw and not artist:
-                artist, title = [p.strip() for p in raw.split(" - ", 1)]
+            elif re.search(r"\s+[-–—]\s+", raw) and not artist:
+                artist, title = re.split(r"\s+[-–—]\s+", raw, maxsplit=1)
+                artist = _clean(artist)
+                title = _clean(title)
             else:
                 title = raw
     if not artist:
@@ -219,24 +260,31 @@ def _generic(url: str) -> dict | None:
 
 
 def extract(url: str) -> dict | None:
-    """Return {"artist", "title", "kind"} for a pasted music link, or None."""
+    """Return {"artist", "title", "kind"} for a pasted music link, or None.
+
+    Never raises: a broken parser or a hostile page degrades to None (the bot
+    then falls back to its AI extractor) instead of crashing the handler.
+    """
     value = (url or "").strip()
-    if not value.startswith(("http://", "https://")):
+    if not value.lower().startswith(("http://", "https://")):
         return None
     low = value.lower()
-    if "spotify.com" in low:
-        return _spotify(value)
-    if "deezer.com" in low:
-        return _deezer(value)
-    if "bandcamp.com" in low:
-        return _bandcamp(value)
-    if "music.apple.com" in low:
-        return _apple_music(value)
-    if "youtube.com" in low or "youtu.be" in low:
-        return _oembed("https://www.youtube.com/oembed", value)
-    if "soundcloud.com" in low:
-        return _oembed("https://soundcloud.com/oembed", value, kind_hint="track")
-    return _generic(value)
+    try:
+        if "spotify.com" in low:
+            return _spotify(value)
+        if "deezer.com" in low:
+            return _deezer(value)
+        if "bandcamp.com" in low:
+            return _bandcamp(value)
+        if "music.apple.com" in low:
+            return _apple_music(value)
+        if "youtube.com" in low or "youtu.be" in low:
+            return _oembed("https://www.youtube.com/oembed", value)
+        if "soundcloud.com" in low:
+            return _oembed("https://soundcloud.com/oembed", value, kind_hint="track")
+        return _generic(value)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 if __name__ == "__main__":
