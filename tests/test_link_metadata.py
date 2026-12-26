@@ -104,6 +104,52 @@ class LinkMetadataTests(unittest.TestCase):
         self.assertEqual(out["title"], "Thump")
         self.assertEqual(out["kind"], "album")
 
+    def test_apple_track_link_prefers_i_param(self):
+        # /album/<slug>/<albumId>?i=<trackId> must resolve the TRACK, not the album.
+        with mock.patch.object(
+            lm,
+            "_get_json",
+            side_effect=lambda u: {
+                "1361787354": {
+                    "results": [{
+                        "wrapperType": "track",
+                        "artistName": "CCFX",
+                        "trackName": "The One to Wait (Sunday of Existence Mix)",
+                    }]
+                },
+                "1361787353": {
+                    "results": [{
+                        "wrapperType": "collection",
+                        "artistName": "CCFX",
+                        "collectionName": "The Remixes - EP",
+                    }]
+                },
+            }[u.rsplit("=", 1)[-1]],
+        ) as get_json:
+            out = lm.extract(
+                "https://music.apple.com/us/album/the-one-to-wait-sunday-of-existence-mix/1361787353?i=1361787354"
+            )
+        self.assertEqual(out["artist"], "CCFX")
+        self.assertEqual(out["title"], "The One to Wait (Sunday of Existence Mix)")
+        self.assertEqual(out["kind"], "track")
+        # the track id was looked up, never the album id
+        self.assertEqual(get_json.call_args_list[0].args[0].endswith("1361787354"), True)
+
+    def test_apple_album_link_without_i_still_album(self):
+        with mock.patch.object(
+            lm,
+            "_get_json",
+            return_value={"results": [{
+                "wrapperType": "collection",
+                "artistName": "Wayne Shorter",
+                "collectionName": "JuJu",
+            }]},
+        ):
+            out = lm.extract("https://music.apple.com/us/album/juju/1444117518")
+        self.assertEqual(out["artist"], "Wayne Shorter")
+        self.assertEqual(out["title"], "JuJu")
+        self.assertEqual(out["kind"], "album")
+
     def test_oembed_provider(self):
         with mock.patch.object(
             lm, "_get_json", return_value={"title": "Thump", "author_name": "Wraz."}
