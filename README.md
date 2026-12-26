@@ -10,6 +10,7 @@ Telegram bot for **trusted members** to download **FLAC** on a Linux VPS.
 Repository: [github.com/dembow-ai/EchoDubBot](https://github.com/dembow-ai/EchoDubBot)
 
 **Day-to-day Telegram guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md)  
+**Operator & agent brief (read first):** [AGENTS.md](AGENTS.md)  
 **Access (plain language):** [ACCESS_AND_INVITES_ELI5.txt](ACCESS_AND_INVITES_ELI5.txt)  
 **Access (operators):** [ACCESS_AND_INVITES.txt](ACCESS_AND_INVITES.txt)  
 **Self-hosted deploy:** [docs/DEPLOY_SELF_HOSTED_RUNNER.md](docs/DEPLOY_SELF_HOSTED_RUNNER.md)

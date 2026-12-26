@@ -2,6 +2,35 @@
 
 This document covers what the bot depends on, what must move, and what changes if EchoDub moves to another VPS, Railway, or Fly.io.
 
+> **Read AGENTS.md first** — it is the canonical operator brief and lists every
+> production gotcha (Tidal CloudFront WAF on `auth.tidal.com`, Orpheus settings
+> key stripping, loginstorage rewrite behavior, one-poller rule, boxd proxy
+> layout, and the current machine inventory). This document covers the generic
+> portability mechanics; AGENTS.md covers what actually breaks in practice.
+
+## Current production layout (as of 2026-12)
+
+Two boxd machines in the `nyc` region, both on the operator's primary boxd
+account:
+
+- `echodub-bot2.nyc.boxd.sh` — bot poller (`echodubbot.service`), helpers in
+  `/usr/local/bin`, Streamrip venv at `/root/apps/streamrip/.venv`, OrpheusDL
+  framework at `/root/apps/orpheusdl` (bootstrapped from source, modules
+  cloned with `--recurse-submodules`), never auto-suspends. GitHub Actions
+  **self-hosted runner** runs here (labels `self-hosted, echodubbot2, boxd`);
+  user `github` with passwordless sudo (`/etc/sudoers.d/github`).
+- `echodub-croc2.nyc.boxd.sh` — croc-web (:9015, systemd `croc-web`), nginx
+  (:9014, `/etc/nginx/conf.d/croc-web.conf`), upload worker (:8099,
+  `echodub-croc-worker.service`, env `/etc/echodub-croc-worker.env`), hourly
+  cleanup timer. Auto-suspends after 15 min; wakes on demand via boxd HTTPS.
+
+Boxd proxies on the croc machine: default → 9014 (GUI),
+`croc-files.*` → 9014 (store download links), `worker.*` → 8099 (upload API).
+
+The **old** machines (`echodub-bot`, `echodub-croc` on the second boxd
+account) were drained on 2026-12-26: bot service stopped + disabled, deploy
+runner deregistered. Destroy them from that account's console when ready.
+
 ## Short answer
 
 | Target | Difficulty | Expected effort | Main constraint |
@@ -199,17 +228,37 @@ Fly.io is a better fit than Railway for a long-running Telegram worker because M
 - [ ] Record installed helper versions and paths.
 - [ ] Provision the destination and persistent volume.
 - [ ] Install ffmpeg, Python, Orpheus, Streamrip.
+- [ ] **Orpheus bootstrap**: clone OrfiTeam/OrpheusDL core, then modules —
+      `Dniel97/orpheusdl-tidal` **with `--recurse-submodules`** (empty
+      `mqa_identifier_python` otherwise), `uhwot/orpheusdl-deezer`,
+      `OrfiDev/orpheusdl-qobuz`; create `.venv`, install core + module
+      requirements **+ `pycryptodomex`**.
+- [ ] **Streamrip**: `pip install streamrip==2.1.0` in its own venv, then run
+      `streamrip-waf-fix.py` (CloudFront WAF on `auth.tidal.com` — see
+      AGENTS.md gotcha 1). Re-run after every streamrip reinstall.
 - [ ] Restore credentials with `0600` permissions.
 - [ ] Restore state and create required directories.
-- [ ] Build the image or systemd unit.
-- [ ] Start **one** Telegram poller.
+- [ ] `music-streamrip-validate` until sources are ready.
+- [ ] Build the image or systemd unit (**`EnvironmentFile=` required**).
+- [ ] Start **one** Telegram poller (stop the old one first).
 - [ ] Test track download.
 - [ ] Test duplicate download.
 - [ ] Test metadata and spectrogram buttons.
 - [ ] Test a small Spotify/Apple/SoundCloud/Bandcamp playlist.
 - [ ] Verify Qobuz playlist creation.
-- [ ] Stop the old poller.
+- [ ] Test the croc leg: file >49 MB → GUI link (`/s/<code>` page 200) + CLI code.
+- [ ] Deregister the old deploy runner; register the new one with the SAME
+      label set only after the old is gone.
 - [ ] Rotate any credentials exposed during migration.
+
+### Migration scripts in this repo
+
+`.github/workflows/migrate-package-state.yml` and
+`migrate-package-orpheus.yml` are one-off `workflow_dispatch` helpers that
+tar the persistent state (and the OrpheusDL framework) into 1-day artifacts
+via the self-hosted runner on the OLD box — only useful while the old runner
+is still registered. `migrate-stop-old-bot.yml` stops the old poller for
+cutover. Delete them after the next migration is complete.
 
 ## Rollback
 
