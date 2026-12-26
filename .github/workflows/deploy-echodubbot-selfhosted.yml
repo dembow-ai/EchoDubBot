@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, echodubbot, boxd]
+    runs-on: [self-hosted, echodubbot2, boxd]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
