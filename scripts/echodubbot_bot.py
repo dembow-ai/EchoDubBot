@@ -5439,8 +5439,9 @@ async def _croc_store_file(file_path: str, token: str) -> tuple[str, str, str]:
             )
 
         error = ""
-        # The worker may live on a machine that was sleeping: the first request
-        # wakes it (boxd resumes on incoming HTTPS), so retry once on failure.
+        # The worker lives on a machine that sleeps between uses (wake on
+        # demand). The first request wakes it via boxd HTTPS; if the proxy
+        # blips during a cold wake, wait and retry once before falling back.
         for attempt in (1, 2):
             rc, body, detail = await croc_worker_attempt()
             if rc == 124:
@@ -5456,7 +5457,7 @@ async def _croc_store_file(file_path: str, token: str) -> tuple[str, str, str]:
                     return browser, cli, ""
             error = str(data.get("error") or detail or body or "croc worker failed")
             if attempt == 1 and error:
-                await asyncio.sleep(4)
+                await asyncio.sleep(10)
         if not CROC_WORKER_FALLBACK:
             return "", "", error[:500]
         print(f"croc worker failed, falling back locally: {error[:200]}", flush=True)
