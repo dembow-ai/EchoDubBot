@@ -1,0 +1,48 @@
+# One-off migration helper: package the bot's persistent state from the OLD
+# bot box (where this self-hosted runner lives) into a workflow artifact.
+# The artifact is downloaded by the operator, pushed to the new box, then
+# deleted. Retention is 1 day.
+name: Package bot state for migration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: [self-hosted, VPS]
+    steps:
+      - name: Tar persistent state
+        run: |
+          set -euo pipefail
+          OUT=/tmp/echodub-state.tar.gz
+          sudo tar -czf "$OUT" \
+            /root/bots/echodubbot/.env \
+            /root/bots/echodubbot/*.state \
+            /root/bots/echodubbot/spek_prefs.json \
+            /root/bots/echodubbot/admin_actions_audit.jsonl \
+            /root/bots/echodubbot/dynamic_allowed_ids.txt \
+            /root/bots/echodubbot/invite_tokens.json \
+            /root/bots/echodubbot/library.db \
+            /root/bots/echodubbot/playlist_cache.sqlite3 \
+            /root/bots/echodubbot/ACCESS_AND_INVITES.txt \
+            /root/bots/echodubbot/ACCESS_AND_INVITES_ELI5.txt \
+            /root/.config/streamrip/config.toml \
+            /root/.config/streamrip/available-sources \
+            /root/apps/orpheusdl/config/settings.json \
+            /root/apps/orpheusdl/config/loginstorage.bin \
+            2>/tmp/tar-errors.txt || true
+          sudo chmod 600 "$OUT"
+          echo "--- captured ---"
+          sudo tar -tzf "$OUT" | head -30
+          echo "--- skipped (missing) ---"
+          cat /tmp/tar-errors.txt | grep -oE "/[^ ']+" | sort -u | head -12 || true
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echodub-state
+          path: /tmp/echodub-state.tar.gz
+          retention-days: 1
+          if-no-files-found: error
