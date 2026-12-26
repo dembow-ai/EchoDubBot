@@ -34,7 +34,7 @@ jobs:
             /root/apps/orpheusdl/config/settings.json \
             /root/apps/orpheusdl/config/loginstorage.bin \
             2>/tmp/tar-errors.txt || true
-          sudo chmod 600 "$OUT"
+          sudo chmod 644 "$OUT"
           echo "--- captured ---"
           sudo tar -tzf "$OUT" | head -30
           echo "--- skipped (missing) ---"
