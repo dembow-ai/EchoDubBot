@@ -2050,6 +2050,13 @@ async def queue_any_link_dl(
     note = await update.message.reply_text("🔎 Resolving link…")
 
     entity = await asyncio.to_thread(link_metadata.extract, url)
+    if entity and not (
+        str(entity.get("artist") or "").strip()
+        and str(entity.get("title") or "").strip()
+    ):
+        # A link page that yielded no usable identity falls through to the AI
+        # extractor instead of searching an empty query.
+        entity = None
     if not entity:
         entity = await asyncio.to_thread(ai_extract_music_entity, url)
     if not entity:

@@ -154,6 +154,38 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         q.answer.assert_awaited_once()
 
 
+class AnyLinkEmptyEntityTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = load_bot_module()
+
+    async def test_empty_entity_falls_through_to_ai(self):
+        note = types.SimpleNamespace(edit_text=mock.AsyncMock())
+        message = types.SimpleNamespace(reply_text=mock.AsyncMock(return_value=note))
+        update = types.SimpleNamespace(
+            message=message,
+            effective_chat=types.SimpleNamespace(id=99),
+            effective_user=types.SimpleNamespace(id=7),
+        )
+        payload = {"services": {"tidal": [{
+            "title": "Song", "artist": "Artist", "artists": ["Artist"],
+            "url": "https://tidal.com/browse/track/1",
+        }], "qobuz": [], "deezer": []}}
+        with mock.patch.object(
+            self.bot.link_metadata, "extract", return_value={"artist": "", "title": "", "kind": "album"}
+        ), mock.patch.object(
+            self.bot, "ai_extract_music_entity",
+            return_value={"artist": "Artist", "title": "Song", "kind": "track"},
+        ) as ai, mock.patch.object(
+            self.bot, "run_orpheus_catalog_search", new=mock.AsyncMock(return_value=payload)
+        ), mock.patch.object(
+            self.bot, "queue_lossless_dl", new=mock.AsyncMock(return_value=0)
+        ) as queue:
+            rc = await self.bot.queue_any_link_dl(update, None, title="", url="https://open.spotify.com/album/x")
+        ai.assert_called_once()
+        self.assertEqual(rc, 0)
+        self.assertEqual(queue.await_args.kwargs["url"], "https://tidal.com/browse/track/1")
+
+
 class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = load_bot_module()
