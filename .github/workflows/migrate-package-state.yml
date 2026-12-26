@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   package:
-    runs-on: [self-hosted, VPS]
+    runs-on: [self-hosted, echodubbot, boxd]
     steps:
       - name: Tar persistent state
         run: |
