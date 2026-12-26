@@ -86,7 +86,9 @@ jobs:
           sleep 2
           sudo systemctl is-active echodubbot
           if [ -x /root/bots/echodubbot/.venv/bin/python ]; then
-            sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py /root/bots/echodubbot/track_resolver.py /root/bots/echodubbot/streamrip_manager.py /root/bots/echodubbot/playlist_converter.py /root/bots/echodubbot/link_metadata.py /root/bots/echodubbot/music_library.py /usr/local/bin/music-library
+            sudo install -m 0755 scripts/vps-music/streamrip-waf-fix.py /usr/local/bin/streamrip-waf-fix
+          sudo /usr/local/bin/streamrip-waf-fix
+          sudo /root/bots/echodubbot/.venv/bin/python -m py_compile /root/bots/echodubbot/bot.py /root/bots/echodubbot/track_resolver.py /root/bots/echodubbot/streamrip_manager.py /root/bots/echodubbot/playlist_converter.py /root/bots/echodubbot/link_metadata.py /root/bots/echodubbot/music_library.py /usr/local/bin/music-library
           else
             sudo python3 -m py_compile /root/bots/echodubbot/bot.py
           fi
