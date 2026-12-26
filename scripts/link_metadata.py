@@ -212,6 +212,20 @@ def _apple_music(url: str) -> dict | None:
     match = APPLE_ID.search(url)
     if not match:
         return None
+    # Apple track links are album URLs with a ?i=<track id> — prefer the
+    # track: the user pasted a song, not the whole album it lives in.
+    track_id = re.search(r"[?&]i=(\d+)", url or "")
+    if track_id:
+        data = _get_json(
+            f"https://itunes.apple.com/lookup?id={urllib.parse.quote(track_id.group(1))}"
+        )
+        results = (data or {}).get("results") or []
+        if results and str(results[0].get("wrapperType") or "") == "track":
+            row = results[0]
+            artist = _clean(str(row.get("artistName") or ""))
+            title = _clean(str(row.get("trackName") or ""))
+            if title:
+                return {"artist": artist, "title": title, "kind": "track"}
     data = _get_json(f"https://itunes.apple.com/lookup?id={urllib.parse.quote(match.group(1))}")
     results = (data or {}).get("results") or []
     if not results:
