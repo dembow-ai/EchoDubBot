@@ -5403,45 +5403,60 @@ async def _croc_store_file(file_path: str, token: str) -> tuple[str, str, str]:
     if CROC_WORKER_URL:
         if not CROC_WORKER_SECRET:
             return "", "", "croc worker secret is not configured"
-        proc = await asyncio.create_subprocess_exec(
-            "curl",
-            "-sS",
-            "--max-time",
-            str(CROC_WORKER_TIMEOUT_SEC),
-            "-X",
-            "POST",
-            "-H",
-            f"X-Croc-Secret: {CROC_WORKER_SECRET}",
-            "-H",
-            f"X-Croc-Token: {token}",
-            "-H",
-            "Content-Type: application/octet-stream",
-            "--data-binary",
-            f"@{file_path}",
-            f"{CROC_WORKER_URL}/store",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=CROC_WORKER_TIMEOUT_SEC + 60
+
+        async def croc_worker_attempt() -> tuple[int, str, str]:
+            proc = await asyncio.create_subprocess_exec(
+                "curl",
+                "-sS",
+                "--max-time",
+                str(CROC_WORKER_TIMEOUT_SEC),
+                "-X",
+                "POST",
+                "-H",
+                f"X-Croc-Secret: {CROC_WORKER_SECRET}",
+                "-H",
+                f"X-Croc-Token: {token}",
+                "-H",
+                "Content-Type: application/octet-stream",
+                "--data-binary",
+                f"@{file_path}",
+                f"{CROC_WORKER_URL}/store",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return "", "", "croc worker timed out"
-        body = stdout.decode("utf-8", errors="replace").strip()
-        detail = stderr.decode("utf-8", errors="replace").strip()
-        try:
-            data = json.loads(body)
-        except ValueError:
-            data = {}
-        if proc.returncode == 0 and data.get("ok"):
-            browser = str(data.get("browser") or "")
-            cli = str(data.get("cli") or "")
-            if browser and cli:
-                return browser, cli, ""
-        error = str(data.get("error") or detail or body or "croc worker failed")
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=CROC_WORKER_TIMEOUT_SEC + 60
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return 124, "", ""
+            return (
+                proc.returncode or 0,
+                stdout.decode("utf-8", errors="replace").strip(),
+                stderr.decode("utf-8", errors="replace").strip(),
+            )
+
+        error = ""
+        # The worker may live on a machine that was sleeping: the first request
+        # wakes it (boxd resumes on incoming HTTPS), so retry once on failure.
+        for attempt in (1, 2):
+            rc, body, detail = await croc_worker_attempt()
+            if rc == 124:
+                return "", "", "croc worker timed out"
+            try:
+                data = json.loads(body)
+            except ValueError:
+                data = {}
+            if rc == 0 and data.get("ok"):
+                browser = str(data.get("browser") or "")
+                cli = str(data.get("cli") or "")
+                if browser and cli:
+                    return browser, cli, ""
+            error = str(data.get("error") or detail or body or "croc worker failed")
+            if attempt == 1 and error:
+                await asyncio.sleep(4)
         if not CROC_WORKER_FALLBACK:
             return "", "", error[:500]
         print(f"croc worker failed, falling back locally: {error[:200]}", flush=True)
