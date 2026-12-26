@@ -1,0 +1,39 @@
+# One-off migration helper #2: package the OrpheusDL framework (code, modules,
+# venv) and the qobuz-dl config from the OLD box into a 1-day artifact.
+name: Package orpheus framework for migration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: [self-hosted, echodubbot, boxd]
+    steps:
+      - name: Tar orpheus framework + qobuz-dl config
+        run: |
+          set -euo pipefail
+          OUT=/tmp/echodub-orpheus.tar.gz
+          sudo tar -czf "$OUT" \
+            --exclude='*/temp' \
+            --exclude='*.pyc' \
+            /root/apps/orpheusdl \
+            /srv/music/.config/qobuz-dl/config.ini \
+            /root/.config/qobuz-dl/config.ini \
+            2>/tmp/tar-errors.txt || true
+          sudo chmod 644 "$OUT"
+          echo "--- size ---"
+          du -sh "$OUT"
+          echo "--- captured ---"
+          sudo tar -tzf "$OUT" | head -12
+          echo "--- skipped (missing) ---"
+          cat /tmp/tar-errors.txt | grep -oE "/[^ ']+" | sort -u | head -8 || true
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echodub-orpheus
+          path: /tmp/echodub-orpheus.tar.gz
+          retention-days: 1
+          if-no-files-found: error
