@@ -302,6 +302,8 @@ def spotify_metadata(url: str) -> dict | None:
         if isinstance(item, dict) and item.get("name")
     ]
     name = (entity.get("name") or entity.get("title") or "").strip()
+    # Album/playlist embeds carry the artist in `subtitle` (no artists list).
+    artist_value = ", ".join(artists) or str(entity.get("subtitle") or "").strip()
     if not name:
         return None
     duration = entity.get("duration")
@@ -316,7 +318,7 @@ def spotify_metadata(url: str) -> dict | None:
         "source": "spotify",
         "kind": entity.get("type") or kind,
         "id": entity.get("id") or spotify_id,
-        "artist": ", ".join(artists),
+        "artist": artist_value,
         "title": name,
         "album": ((album.get("name") or "") if isinstance(album, dict) else ""),
         "duration": duration_sec,

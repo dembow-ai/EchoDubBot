@@ -78,11 +78,11 @@ def _spotify(url: str) -> dict | None:
     if not data:
         return None
     kind = "album" if str(data.get("kind", "")).lower() in ("album",) else "track"
-    return {
-        "artist": _clean(str(data.get("artist") or "")),
-        "title": _clean(str(data.get("album" if kind == "album" else "title") or "")),
-        "kind": kind,
-    }
+    artist = _clean(str(data.get("artist") or ""))
+    title = _clean(str(data.get("title") or ""))
+    if not artist or not title:
+        return None
+    return {"artist": artist, "title": title, "kind": kind}
 
 
 def _deezer(url: str) -> dict | None:
@@ -111,24 +111,54 @@ def _bandcamp(url: str) -> dict | None:
     html = _get_text(url)
     if not html:
         return None
+    # 1) JSON-LD — current Bandcamp markup (MusicRecording=track, MusicAlbum=album).
+    for block in re.findall(
+        r'<script type="application/ld\+json">(.*?)</script>', html, re.S
+    ):
+        try:
+            data = json.loads(block)
+        except ValueError:
+            continue
+        ld_type = str(data.get("@type") or "")
+        if ld_type not in ("MusicRecording", "MusicAlbum"):
+            continue
+        artist_obj = data.get("byArtist") or {}
+        artist = (
+            str(artist_obj.get("name") or "").strip()
+            if isinstance(artist_obj, dict)
+            else str(artist_obj).strip()
+        )
+        title = _clean(str(data.get("name") or ""))
+        if title:
+            return {
+                "artist": _clean(artist),
+                "title": title,
+                "kind": "album" if ld_type == "MusicAlbum" else "track",
+            }
+    # 2) Legacy TralbumData blob.
     match = re.search(r"var TralbumData = (.*?);\s*</script>", html, re.S)
     blob = match.group(1) if match else html
     artist_m = BC_ARTIST.search(blob)
     title_m = (BC_ALBUM_TITLE if kind == "album" else BC_TRACK_TITLE).search(blob)
     artist = _unescape(artist_m.group(1)) if artist_m else ""
     title = _unescape(title_m.group(1)) if title_m else ""
+    # 3) og:title fallback ("Title, by Artist" or "Artist - Title").
     if not title:
         og = OG_TITLE.search(html)
         if og:
             raw = _clean(og.group(1))
-            if " - " in raw and not artist:
+            if ", by " in raw:
+                title, _, artist = raw.rpartition(", by ")
+                title = _clean(title)
+                artist = _clean(artist)
+            elif " - " in raw and not artist:
                 artist, title = [p.strip() for p in raw.split(" - ", 1)]
             else:
                 title = raw
     if not artist:
         site = OG_SITE.search(html)
         artist = _clean(site.group(1)) if site else ""
-    if not title:
+    if not title or not artist:
         return None
     return {"artist": _clean(artist), "title": _clean(title), "kind": kind}
 

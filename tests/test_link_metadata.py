@@ -8,30 +8,69 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import link_metadata as lm
 
 BANDCAMP_ALBUM_HTML = (
-    "<html><head><meta property='og:title' content='Wraz. - Thump'></head>"
-    "<script>var TralbumData = {\"artist\": \"Wraz.\", \"album_title\": \"Thump\", "
-    "\"trackinfo\": [{\"title\": \"Thump\"}]};</script></html>"
+    "<html><head><meta property='og:title' content='Isles, by Bicep'></head>"
+    "<script type=\"application/ld+json\">{\"@type\": \"MusicAlbum\", \"name\": \"Isles\", "
+    "\"byArtist\": {\"@type\": \"MusicGroup\", \"name\": \"Bicep\"}}</script></html>"
 )
 BANDCAMP_TRACK_HTML = (
-    "<html><script>var TralbumData = {\"artist\": \"Wraz.\", "
-    "\"current\": {\"title\": \"Thump\"}};</script></html>"
+    "<html><script type=\"application/ld+json\">{\"@type\": \"MusicRecording\", \"name\": \"Atlas\", "
+    "\"byArtist\": {\"@type\": \"MusicGroup\", \"name\": \"Bicep\"}}</script></html>"
+)
+BANDCAMP_LEGACY_HTML = (
+    "<html><script>var TralbumData = {\"artist\": \"Wraz.\", \"album_title\": \"Thump\", "
+    "\"trackinfo\": [{\"title\": \"Thump\"}]};</script></html>"
 )
 
 
 class LinkMetadataTests(unittest.TestCase):
-    def test_bandcamp_album_page(self):
+    def test_bandcamp_album_page_jsonld(self):
         with mock.patch.object(lm, "_get_text", return_value=BANDCAMP_ALBUM_HTML):
+            out = lm.extract("https://wraz.bandcamp.com/album/thump")
+        self.assertEqual(out["artist"], "Bicep")
+        self.assertEqual(out["title"], "Isles")
+        self.assertEqual(out["kind"], "album")
+
+    def test_bandcamp_track_page_jsonld(self):
+        with mock.patch.object(lm, "_get_text", return_value=BANDCAMP_TRACK_HTML):
+            out = lm.extract("https://wraz.bandcamp.com/track/thump")
+        self.assertEqual(out["artist"], "Bicep")
+        self.assertEqual(out["title"], "Atlas")
+        self.assertEqual(out["kind"], "track")
+
+    def test_bandcamp_legacy_tralbumdata_still_works(self):
+        with mock.patch.object(lm, "_get_text", return_value=BANDCAMP_LEGACY_HTML):
             out = lm.extract("https://wraz.bandcamp.com/album/thump")
         self.assertEqual(out["artist"], "Wraz.")
         self.assertEqual(out["title"], "Thump")
         self.assertEqual(out["kind"], "album")
 
-    def test_bandcamp_track_page(self):
-        with mock.patch.object(lm, "_get_text", return_value=BANDCAMP_TRACK_HTML):
-            out = lm.extract("https://wraz.bandcamp.com/track/thump")
-        self.assertEqual(out["artist"], "Wraz.")
-        self.assertEqual(out["title"], "Thump")
-        self.assertEqual(out["kind"], "track")
+    def test_bandcamp_og_title_by_artist_fallback(self):
+        html = "<meta property='og:title' content='Isles, by Bicep'>"
+        with mock.patch.object(lm, "_get_text", return_value=html):
+            out = lm.extract("https://bicep.bandcamp.com/album/isles")
+        self.assertEqual(out["artist"], "Bicep")
+        self.assertEqual(out["title"], "Isles")
+
+    def test_spotify_album_uses_subtitle_artist(self):
+        if True:  # keep indentation stable
+            fake = {
+                "source": "spotify", "kind": "album", "id": "x",
+                "artist": "Pitbull", "title": "Global Warming", "album": "",
+                "duration": 0, "release_date": "",
+            }
+            with mock.patch(
+                "track_resolver.spotify_metadata", return_value=fake
+            ) as meta:
+                out = lm._spotify("https://open.spotify.com/album/x")
+            meta.assert_called_once()
+            self.assertEqual(out["artist"], "Pitbull")
+            self.assertEqual(out["title"], "Global Warming")
+            self.assertEqual(out["kind"], "album")
+
+    def test_spotify_empty_entity_returns_none(self):
+        fake = {"source": "spotify", "kind": "album", "artist": "", "title": ""}
+        with mock.patch("track_resolver.spotify_metadata", return_value=fake):
+            self.assertIsNone(lm._spotify("https://open.spotify.com/album/x"))
 
     def test_deezer_url_uses_api(self):
         with mock.patch.object(
