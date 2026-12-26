@@ -231,7 +231,10 @@ class TelegramUxHelperTests(unittest.TestCase):
         names = [c.name for c in bot.build_bot_command_list(manager=False, devtools=False)]
         self.assertEqual(
             names,
-            ["start", "dl", "queue", "settings", "status", "id", "help"],
+            [
+            "start", "dl", "login", "history", "queue",
+            "settings", "status", "id", "help",
+        ],
         )
         self.assertNotIn("search", names)
         self.assertNotIn("cleanup", names)
