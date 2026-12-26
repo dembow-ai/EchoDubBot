@@ -158,6 +158,8 @@ _ORPHEUS_PICK_BY_TOKEN: dict[str, dict] = {}
 BOT_COMMANDS_USER: list[tuple[str, str]] = [
     ("start", "Home"),
     ("dl", "Download FLAC"),
+    ("login", "Connect Qobuz/Tidal/Deezer"),
+    ("history", "Recent downloads & re-send"),
     ("queue", "Download queue"),
     ("settings", "Preview & options"),
     ("status", "Access & session"),
