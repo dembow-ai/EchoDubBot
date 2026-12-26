@@ -144,6 +144,23 @@ def login_status() -> int:
     return 0
 
 
+def _ensure_qobuz_app_credentials(qobuz) -> bool:
+    """Qobuz catalog requests need app_id/secrets; reuse Orpheus's if absent."""
+    if qobuz.get("app_id") and qobuz.get("secrets"):
+        return True
+    orpheus_settings = "/root/apps/orpheusdl/config/settings.json"
+    try:
+        with open(orpheus_settings, "r", encoding="utf-8") as f:
+            module = json.load(f).get("modules", {}).get("qobuz", {})
+        if module.get("app_id") and module.get("app_secret"):
+            qobuz["app_id"] = module["app_id"]
+            qobuz["secrets"] = [module["app_secret"]]
+            return True
+    except (OSError, ValueError, TypeError):
+        pass
+    return bool(qobuz.get("app_id") and qobuz.get("secrets"))
+
+
 def login_qobuz() -> int:
     email = os.getenv("QOBUZ_EMAIL", "").strip()
     password = os.getenv("QOBUZ_PASSWORD", "")
@@ -153,18 +170,7 @@ def login_qobuz() -> int:
         return 2
     document = _load_config()
     qobuz = document.setdefault("qobuz", {})
-    if not qobuz.get("app_id") or not qobuz.get("secrets"):
-        # Reuse the app credentials already configured for Orpheus, if any.
-        orpheus_settings = "/root/apps/orpheusdl/config/settings.json"
-        try:
-            with open(orpheus_settings, "r", encoding="utf-8") as f:
-                module = json.load(f).get("modules", {}).get("qobuz", {})
-            if module.get("app_id") and module.get("app_secret"):
-                qobuz["app_id"] = module["app_id"]
-                qobuz["secrets"] = [module["app_secret"]]
-        except (OSError, ValueError, TypeError):
-            pass
-    if not qobuz.get("app_id") or not qobuz.get("secrets"):
+    if not _ensure_qobuz_app_credentials(qobuz):
         print("no Qobuz app_id/secrets available (run streamrip-import-orpheus-config)", file=sys.stderr)
         print("RESULT failed", flush=True)
         return 2
@@ -174,6 +180,27 @@ def login_qobuz() -> int:
     qobuz.setdefault("quality", 3)
     _save_config(document)
     step("Qobuz credentials saved; validating catalog access…")
+    return _finish("qobuz")
+
+
+def login_qobuz_token() -> int:
+    """Log in with a pasted Qobuz user auth token (no password needed)."""
+    token = os.getenv("QOBUZ_TOKEN", "").strip()
+    if not token or not re.fullmatch(r"[A-Za-z0-9_\-+/=.]{20,}", token):
+        print("missing/invalid QOBUZ_TOKEN", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 2
+    document = _load_config()
+    qobuz = document.setdefault("qobuz", {})
+    if not _ensure_qobuz_app_credentials(qobuz):
+        print("no Qobuz app_id/secrets available (run streamrip-import-orpheus-config)", file=sys.stderr)
+        print("RESULT failed", flush=True)
+        return 2
+    qobuz["use_auth_token"] = True
+    qobuz["password_or_token"] = token
+    qobuz.setdefault("quality", 3)
+    _save_config(document)
+    step("Qobuz token saved; validating catalog access…")
     return _finish("qobuz")
 
 
@@ -277,12 +304,14 @@ def main() -> int:
         return login_status()
     if mode == "qobuz":
         return login_qobuz()
+    if mode == "qobuz-token":
+        return login_qobuz_token()
     if mode == "deezer":
         return login_deezer()
     if mode == "tidal" and args[1:2] == ["device"]:
         return login_tidal_device()
     print(
-        "usage: music-login [status | qobuz | deezer | tidal device]",
+        "usage: music-login [status | qobuz | qobuz-token | deezer | tidal device]",
         file=sys.stderr,
     )
     return 2

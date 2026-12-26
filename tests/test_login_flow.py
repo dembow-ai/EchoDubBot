@@ -88,6 +88,31 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn(99, self.bot.LOGIN_SESSIONS)
 
+    async def test_qobuz_token_paste_skips_password(self):
+        self.bot.start_login_session(99, "qobuz", "email")
+        token = "M" * 48
+        update = make_update(token)
+        context = types.SimpleNamespace(
+            bot=types.SimpleNamespace(
+                send_message=mock.AsyncMock(
+                    return_value=types.SimpleNamespace(message_id=9)
+                )
+            )
+        )
+        with mock.patch.object(
+            self.bot,
+            "run_music_login",
+            new=mock.AsyncMock(return_value=(0, ["RESULT ready", "READY qobuz"])),
+        ) as run, mock.patch.object(
+            self.bot, "delete_user_message", new=mock.AsyncMock()
+        ):
+            handled = await self.bot.handle_login_text(update, context, token)
+        self.assertTrue(handled)
+        self.assertNotIn(99, self.bot.LOGIN_SESSIONS)
+        run.assert_awaited_once()
+        self.assertEqual(run.await_args.args[0], ["qobuz-token"])
+        self.assertEqual(run.await_args.kwargs["env_extra"], {"QOBUZ_TOKEN": token})
+
     async def test_cancel_clears_session(self):
         self.bot.start_login_session(99, "deezer", "arl")
         update = make_update("cancel")

@@ -2275,10 +2275,13 @@ LOGIN_SOURCE_LABELS = (
 )
 LOGIN_SESSIONS: dict[int, dict] = {}
 
+QOBUZ_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-+/=.]{40,}$")
+
 LOGIN_PROMPTS = {
     "qobuz": (
         "🎵 Qobuz login\n\n"
-        "Send your Qobuz email now — I delete it right after saving.\n"
+        "Send your Qobuz email — or paste a Qobuz token directly.\n"
+        "I delete the message right after saving.\n"
         "✖️ /login cancel"
     ),
     "deezer": (
@@ -2395,16 +2398,23 @@ async def finish_password_login(
     """Run music-login for qobuz/deezer and refresh the status card."""
     session = LOGIN_SESSIONS.pop(update.effective_chat.id, None) or {}
     data = session.get("data") or {}
-    env_extra = (
-        {"QOBUZ_EMAIL": data.get("email", ""), "QOBUZ_PASSWORD": data.get("password", "")}
-        if service == "qobuz"
-        else {"DEEZER_ARL": data.get("arl", "")}
-    )
+    if service == "qobuz" and data.get("token"):
+        args = ["qobuz-token"]
+        env_extra = {"QOBUZ_TOKEN": data["token"]}
+    elif service == "qobuz":
+        args = ["qobuz"]
+        env_extra = {
+            "QOBUZ_EMAIL": data.get("email", ""),
+            "QOBUZ_PASSWORD": data.get("password", ""),
+        }
+    else:
+        args = [service]
+        env_extra = {"DEEZER_ARL": data.get("arl", "")}
     status = await context.bot.send_message(
         chat_id=update.effective_chat.id,
         text=f"⏳ Saving & validating {service.capitalize()}…",
     )
-    rc, lines = await run_music_login([service], env_extra=env_extra)
+    rc, lines = await run_music_login(args, env_extra=env_extra)
     result = login_line(lines, "RESULT ")
     ready = _ready_set_from_line(login_line(lines, "READY "))
     card_text, card_kb = build_login_card(ready)
@@ -2417,7 +2427,7 @@ async def finish_password_login(
     else:
         await safe_edit(
             status,
-            f"❌ {service.capitalize()} login failed (wrong credentials or app config).\n\n{card_text}",
+            f"❌ {service.capitalize()} login failed (invalid token or app config).\n\n{card_text}",
             reply_markup=card_kb,
         )
 
@@ -2498,9 +2508,16 @@ async def handle_login_text(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     service = session.get("service")
     if service == "qobuz" and session.get("step") == "email":
         value = text.strip()
+        if QOBUZ_TOKEN_RE.fullmatch(value):
+            # A pasted Qobuz user auth token skips the email+password flow.
+            session["data"]["token"] = value
+            await delete_user_message(update, context)
+            await finish_password_login(update, context, "qobuz")
+            return True
         if " " in value or "@" not in value:
             await update.message.reply_text(
-                "That doesn't look like an email. Send your Qobuz email, or ✖️ /login cancel."
+                "That doesn't look like an email or token. Send your Qobuz email, "
+                "paste a Qobuz token, or ✖️ /login cancel."
             )
             return True
         session["data"]["email"] = value
