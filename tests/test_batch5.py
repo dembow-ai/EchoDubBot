@@ -295,6 +295,69 @@ class VerifyStreamingCandidatesTests(unittest.TestCase):
             self.assertIsNone(self.bot.verify_streaming_candidates(payload, entity))
 
 
+class VerifyUkgDubstepRegressionTests(unittest.TestCase):
+    """Cases surfaced by the UKG / 140 dubstep tune sweep."""
+
+    def setUp(self):
+        self.bot = load_bot_module()
+
+    def test_single_token_artist_in_longer_name_rejected(self):
+        # "Mala - Alicia" must not match "La Mala Senda - Alicia".
+        payload = {"services": {"tidal": [{
+            "artist": "La Mala Senda", "title": "Alicia",
+            "duration": 300, "url": "https://tidal.com/browse/track/5",
+        }]}}
+        entity = {"artist": "Mala", "title": "Alicia"}
+        self.assertIsNone(self.bot.verify_streaming_candidates(payload, entity))
+
+    def test_row_title_shorter_than_query_rejected_without_duration(self):
+        # "Stone Cold Crazy" vs "Stone Cold" is not a safe match unanchored.
+        payload = {"services": {"tidal": [{
+            "artist": "Groove Chronicles (Noodles)", "title": "Stone Cold",
+            "url": "https://tidal.com/browse/track/6",
+        }]}}
+        entity = {"artist": "Groove Chronicles", "title": "Stone Cold Crazy"}
+        self.assertIsNone(self.bot.verify_streaming_candidates(payload, entity))
+
+    def test_multi_artist_query_accepts_single_credited_artist(self):
+        # "Benga & Coki - Night" -> catalog credits "Benga - Night".
+        payload = {"services": {"tidal": [{
+            "artist": "Benga", "title": "Night",
+            "url": "https://tidal.com/browse/track/7",
+        }]}}
+        entity = {"artist": "Benga & Coki", "title": "Night"}
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner = self.bot.verify_streaming_candidates(payload, entity)
+        self.assertEqual(winner["service"], "tidal")
+
+    def test_superstring_title_accepts_without_duration(self):
+        # "Gorgon" -> "Gorgon Sound" (row title contains full query title).
+        payload = {"services": {"tidal": [{
+            "artist": "Horsepower Productions", "title": "Gorgon Sound",
+            "url": "https://tidal.com/browse/track/8",
+        }]}}
+        entity = {"artist": "Horsepower Productions", "title": "Gorgon"}
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner = self.bot.verify_streaming_candidates(payload, entity)
+        self.assertIsNotNone(winner)
+
+    def test_duration_anchor_still_allows_containment_artist(self):
+        payload = {"services": {"tidal": [{
+            "artist": "Zed Bias", "title": "Neighbourhood (Radio Mix)",
+            "duration": 320, "url": "https://tidal.com/browse/track/9",
+        }]}}
+        entity = {"artist": "Zed Bias", "title": "Neighbourhood", "duration": 321}
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner = self.bot.verify_streaming_candidates(payload, entity)
+        self.assertIsNotNone(winner)
+
+
 class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = load_bot_module()

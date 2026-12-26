@@ -2109,39 +2109,64 @@ def verify_streaming_candidates(
     if not want_title:
         return None
 
-    def title_ok(row_title: str) -> bool:
+    def title_ok(row_title: str, duration_anchored: bool) -> bool:
         rt = normalize_match_text(row_title)
         if not rt:
             return False
-        if rt == want_title or rt in want_title or want_title in rt:
+        if rt == want_title:
             return True
-        return difflib.SequenceMatcher(None, rt, want_title).ratio() >= 0.82
+        if duration_anchored:
+            # Duration is a strong anchor: containment or high similarity.
+            if rt in want_title or want_title in rt:
+                return True
+            return difflib.SequenceMatcher(None, rt, want_title).ratio() >= 0.82
+        # No duration: require the row title to CONTAIN the full query title
+        # ("Gorgon" -> "Gorgon Sound" ok; "Stone Cold Crazy" vs "Stone Cold" no).
+        return want_title in rt
 
-    def artist_ok(row_artist: str) -> bool:
+    def artist_ok(row_artist: str, duration_anchored: bool) -> bool:
         ra = normalize_match_text(row_artist)
         if not ra:
             return not want_artist  # no artist info on either side
         if ra == want_artist:
             return True
         ra_tokens = set(ra.split())
-        if want_artist_tokens and (ra_tokens & want_artist_tokens):
+        if duration_anchored:
+            return bool(want_artist_tokens and (ra_tokens & want_artist_tokens))
+        # No duration: artist must be unambiguous. Row artist fully credited
+        # within the query string ("Benga" in "Benga & Coki"), or the query
+        # names several artists and the row lists that act ("Groove
+        # Chronicles" in "Groove Chronicles (Noodles)", >= 2 query tokens).
+        # A single query token inside a longer different name ("Mala" in
+        # "La Mala Senda") is rejected.
+        if ra_tokens <= want_artist_tokens:
             return True
-        return False
+        return want_artist_tokens <= ra_tokens and len(want_artist_tokens) >= 2
 
     best = None
     for source in ("tidal", "qobuz", "deezer"):
         for row in services.get(source) or []:
             title = str(row.get("title") or "")
-            if not title_ok(title):
-                continue
             row_duration = row.get("duration")
-            if want_duration and row_duration:
-                try:
-                    if abs(int(row_duration) - int(want_duration)) > 3:
-                        continue
-                except (TypeError, ValueError):
-                    pass
-            if not artist_ok(str(row.get("artist") or "")):
+            duration_anchored = bool(
+                want_duration and row_duration
+            )
+            try:
+                duration_anchored = (
+                    duration_anchored
+                    and abs(int(row_duration) - int(want_duration)) <= 3
+                )
+            except (TypeError, ValueError):
+                duration_anchored = False
+            if not title_ok(title, duration_anchored):
+                continue
+            if duration_anchored:
+                duration_ok = True
+            elif want_duration and row_duration:
+                continue  # both known but disagree
+            else:
+                duration_ok = False
+            if not artist_ok(str(row.get("artist") or ""), duration_anchored):
                 continue
             url = (row.get("url") or "").strip()
             if not url or not streamrip_manager.ready_for_url(url):
