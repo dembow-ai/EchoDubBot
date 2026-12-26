@@ -200,6 +200,16 @@ def login_qobuz_token() -> int:
     qobuz["password_or_token"] = token
     qobuz.setdefault("quality", 3)
     _save_config(document)
+    # The OrpheusDL qobuz module (catalog search) reads the same user token
+    # from its own settings.json — keep both configs in sync.
+    try:
+        orpheus_settings = "/root/apps/orpheusdl/config/settings.json"
+        data = json.load(open(orpheus_settings, encoding="utf-8"))
+        data.setdefault("modules", {}).setdefault("qobuz", {})["auth_token"] = token
+        json.dump(data, open(orpheus_settings, "w", encoding="utf-8"), indent=4)
+        step("Orpheus qobuz module token updated too")
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"orpheus settings update failed: {exc}", file=sys.stderr)
     step("Qobuz token saved; validating catalog access…")
     return _finish("qobuz")
 

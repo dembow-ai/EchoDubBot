@@ -100,18 +100,30 @@ def search(query: str, kind: str = "track", limit: int = 8) -> dict:
     query_type = (
         DownloadTypeEnum.album if kind == "album" else DownloadTypeEnum.track
     )
-    orpheus = Orpheus()
-    services: dict[str, list[dict]] = {"tidal": [], "qobuz": [], "deezer": []}
-    errors: dict[str, str] = {}
 
-    for name in ("tidal", "qobuz", "deezer"):
-        try:
-            mod = orpheus.load_module(name)
-            raw = mod.search(query_type, query, limit=limit) or []
-            services[name] = [_serialize(name, kind, item) for item in raw[:limit]]
-        except Exception as exc:  # noqa: BLE001
-            errors[name] = str(exc)
-            services[name] = []
+    # Module loading and searching may print log lines (e.g. "Logging into
+    # Qobuz"); keep stdout clean for the JSON payload by moving stdout to
+    # stderr for the duration of the orpheus work.
+    real_stdout = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr  # catch print() even via captured handles
+        orpheus = Orpheus()
+        services: dict[str, list[dict]] = {"tidal": [], "qobuz": [], "deezer": []}
+        errors: dict[str, str] = {}
+
+        for name in ("tidal", "qobuz", "deezer"):
+            try:
+                mod = orpheus.load_module(name)
+                raw = mod.search(query_type, query, limit=limit) or []
+                services[name] = [_serialize(name, kind, item) for item in raw[:limit]]
+            except Exception as exc:  # noqa: BLE001
+                errors[name] = str(exc)
+                services[name] = []
+    finally:
+        sys.stdout = sys.__stdout__
+        os.dup2(real_stdout, 1)
+        os.close(real_stdout)
 
     return {
         "query": query,
