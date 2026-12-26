@@ -83,7 +83,10 @@ def _spotify(url: str) -> dict | None:
     title = _clean(str(data.get("title") or ""))
     if not artist or not title:
         return None
-    return {"artist": artist, "title": title, "kind": kind}
+    out = {"artist": artist, "title": title, "kind": kind}
+    if data.get("duration"):
+        out["duration"] = int(data.get("duration") or 0)
+    return out
 
 
 def _deezer(url: str) -> dict | None:
@@ -98,11 +101,14 @@ def _deezer(url: str) -> dict | None:
     artist_obj = data.get("artist") or {}
     if isinstance(artist_obj, dict):
         artist = str(artist_obj.get("name") or "")
-    return {
+    out = {
         "artist": _clean(artist),
         "title": _clean(str(data.get("title") or "")),
         "kind": kind,
     }
+    if data.get("duration"):
+        out["duration"] = int(data.get("duration") or 0)
+    return out
 
 
 def _bandcamp(url: str) -> dict | None:
@@ -225,7 +231,11 @@ def _apple_music(url: str) -> dict | None:
             artist = _clean(str(row.get("artistName") or ""))
             title = _clean(str(row.get("trackName") or ""))
             if title:
-                return {"artist": artist, "title": title, "kind": "track"}
+                out = {"artist": artist, "title": title, "kind": "track"}
+                ms = row.get("trackTimeMillis")
+                if ms:
+                    out["duration"] = int(ms) // 1000
+                return out
     data = _get_json(f"https://itunes.apple.com/lookup?id={urllib.parse.quote(match.group(1))}")
     results = (data or {}).get("results") or []
     if not results:

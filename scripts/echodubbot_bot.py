@@ -1952,6 +1952,7 @@ async def queue_spotify_dl(
     # resolver store_ids are the fallback when the catalog has no exact match.
     measure_artist = str(result.get("artist") or spotify.get("artist") or "").strip()
     measure_title = str(result.get("title") or spotify.get("title") or "").strip()
+    payload: dict = {}
     if measure_artist and measure_title:
         try:
             payload = await run_orpheus_catalog_search(
@@ -1976,6 +1977,27 @@ async def queue_spotify_dl(
             )
     source, download_url = streamrip_manager.download_url_for_result(result)
     if not download_url:
+        # Last verification pass before "unavailable": the Spotify metadata
+        # gives us the true duration — check the loose candidates against it.
+        spotify_entity = {
+            "artist": measure_artist,
+            "title": measure_title,
+            "duration": result.get("duration"),
+        }
+        if payload:
+            verified = verify_streaming_candidates(payload, spotify_entity)
+            if verified and verified.get("url"):
+                service = (verified.get("service") or "Tidal").capitalize()
+                await safe_edit(
+                    note, f"Spotify → {service} (verified) · {label or title or 'track'}"
+                )
+                return await queue_lossless_dl(
+                    update,
+                    context,
+                    title=label or title,
+                    url=str(verified["url"]),
+                    status_message=note,
+                )
         known = label or title or "that Spotify link"
         try:
             links = await asyncio.to_thread(
@@ -2060,6 +2082,76 @@ def ai_extract_music_entity(text: str) -> dict | None:
     return {"artist": artist, "title": title, "kind": kind}
 
 
+def verify_streaming_candidates(
+    payload: dict, entity: dict | None
+) -> dict | None:
+    """
+    Verify a loose catalog candidate is really the pasted release.
+
+    The exact matcher refuses near-misses; but a pasted link proves the
+    release exists, so "no 100% match" must be checked before we call it
+    unavailable. A candidate is accepted when:
+
+    - duration agrees with the pasted entity (both known, within 3s), and
+    - the title matches under normalization, containment, or high similarity,
+    - and the artist matches or is contained in the pasted artist string.
+
+    Ready sources win, in Tidal -> Qobuz -> Deezer order.
+    """
+    services = (payload or {}).get("services") or {}
+    entity = entity or {}
+    want_title = normalize_match_text(str(entity.get("title") or ""))
+    want_artist = normalize_match_text(str(entity.get("artist") or ""))
+    want_artist_tokens = set(want_artist.split())
+    want_duration = entity.get("duration")
+    if not want_title:
+        return None
+
+    def title_ok(row_title: str) -> bool:
+        rt = normalize_match_text(row_title)
+        if not rt:
+            return False
+        if rt == want_title or rt in want_title or want_title in rt:
+            return True
+        return difflib.SequenceMatcher(None, rt, want_title).ratio() >= 0.82
+
+    def artist_ok(row_artist: str) -> bool:
+        ra = normalize_match_text(row_artist)
+        if not ra:
+            return not want_artist  # no artist info on either side
+        if ra == want_artist:
+            return True
+        ra_tokens = set(ra.split())
+        if want_artist_tokens and (ra_tokens & want_artist_tokens):
+            return True
+        return False
+
+    best = None
+    for source in ("tidal", "qobuz", "deezer"):
+        for row in services.get(source) or []:
+            title = str(row.get("title") or "")
+            if not title_ok(title):
+                continue
+            row_duration = row.get("duration")
+            if want_duration and row_duration:
+                try:
+                    if abs(int(row_duration) - int(want_duration)) > 3:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if not artist_ok(str(row.get("artist") or "")):
+                continue
+            url = (row.get("url") or "").strip()
+            if not url or not streamrip_manager.ready_for_url(url):
+                continue
+            best = dict(row)
+            best["service"] = source
+            break
+        if best:
+            break
+    return best
+
+
 async def queue_any_link_dl(
     update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, url: str
 ) -> int:
@@ -2105,9 +2197,15 @@ async def queue_any_link_dl(
     except Exception:
         payload = {}
     if payload:
-        winner, *_ = pick_orpheus_dl_match(
+        winner, _, _, _ = pick_orpheus_dl_match(
             payload, query_artist=artist, query_title=name
         )
+        if not winner:
+            # The exact matcher is deliberately strict; before declaring the
+            # release unavailable, verify against the loose candidates using
+            # duration + title/artist containment (the pasted link proves the
+            # release exists, so a near-miss must be checked, not dropped).
+            winner = verify_streaming_candidates(payload, entity)
     if not winner or not winner.get("url"):
         try:
             links = await asyncio.to_thread(

@@ -219,6 +219,82 @@ class MatchStylingTests(unittest.TestCase):
         )
 
 
+class VerifyStreamingCandidatesTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = load_bot_module()
+
+    def test_duration_anchor_accepts_containment_match(self):
+        # The Mentira case: catalog title is a superstring, artist a substring.
+        payload = {"services": {"tidal": [{
+            "artist": "Marcos Valle",
+            "title": "Mentira (Chega De Mentira)",
+            "duration": 223,
+            "url": "https://tidal.com/browse/track/9",
+        }], "qobuz": [], "deezer": []}}
+        entity = {"artist": "Mariana Matsui, Marcos Valle", "title": "Mentira", "duration": 223}
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner = self.bot.verify_streaming_candidates(payload, entity)
+        self.assertIsNotNone(winner)
+        self.assertEqual(winner["service"], "tidal")
+
+    def test_duration_mismatch_rejects(self):
+        payload = {"services": {"tidal": [{
+            "artist": "Marcos Valle", "title": "Mentira (Chega De Mentira)",
+            "duration": 180, "url": "https://tidal.com/browse/track/9",
+        }]}}
+        entity = {"artist": "Marcos Valle", "title": "Mentira", "duration": 223}
+        self.assertIsNone(self.bot.verify_streaming_candidates(payload, entity))
+
+    def test_wrong_artist_rejects(self):
+        payload = {"services": {"tidal": [{
+            "artist": "Someone Else", "title": "Mentira",
+            "duration": 223, "url": "https://tidal.com/browse/track/9",
+        }]}}
+        entity = {"artist": "Marcos Valle", "title": "Mentira", "duration": 223}
+        self.assertIsNone(self.bot.verify_streaming_candidates(payload, entity))
+
+    def test_prefers_ready_source_order(self):
+        payload = {"services": {
+            "tidal": [{"artist": "Marcos Valle", "title": "Mentira", "duration": 223,
+                       "url": "https://tidal.com/browse/track/1"}],
+            "qobuz": [{"artist": "Marcos Valle", "title": "Mentira", "duration": 223,
+                       "url": "https://play.qobuz.com/track/2"}],
+        }}
+        entity = {"artist": "Marcos Valle", "title": "Mentira", "duration": 223}
+        with mock.patch.object(
+            self.bot.streamrip_manager,
+            "ready_for_url",
+            side_effect=lambda u: "qobuz" in u,
+        ):
+            winner = self.bot.verify_streaming_candidates(payload, entity)
+        self.assertEqual(winner["service"], "qobuz")
+
+    def test_no_duration_still_verifies_by_containment(self):
+        payload = {"services": {"deezer": [{
+            "artist": "CCFX", "title": "The One to Wait (Sunday of Existence Mix)",
+            "url": "https://www.deezer.com/track/3",
+        }]}}
+        entity = {"artist": "CCFX", "title": "The One to Wait"}
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=True
+        ):
+            winner = self.bot.verify_streaming_candidates(payload, entity)
+        self.assertEqual(winner["service"], "deezer")
+
+    def test_unready_source_not_chosen(self):
+        payload = {"services": {"tidal": [{
+            "artist": "Marcos Valle", "title": "Mentira",
+            "duration": 223, "url": "https://tidal.com/browse/track/1",
+        }]}}
+        entity = {"artist": "Marcos Valle", "title": "Mentira", "duration": 223}
+        with mock.patch.object(
+            self.bot.streamrip_manager, "ready_for_url", return_value=False
+        ):
+            self.assertIsNone(self.bot.verify_streaming_candidates(payload, entity))
+
+
 class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = load_bot_module()
