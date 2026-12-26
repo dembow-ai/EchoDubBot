@@ -186,6 +186,39 @@ class AnyLinkEmptyEntityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.await_args.kwargs["url"], "https://tidal.com/browse/track/1")
 
 
+class MatchStylingTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = load_bot_module()
+
+    def test_artist_punctuation_styling_matches(self):
+        # Catalog "J:Kenzo" vs query "JKenzo" (colon deleted, not spaced)
+        self.assertTrue(self.bot.artist_exact_match("JKenzo", ["J:Kenzo"], ""))
+        self.assertTrue(self.bot.artist_exact_match("J:Kenzo", ["JKenzo"], "JKenzo"))
+        # "P!nk" is NOT "Pink" (different letters) — must stay unmatched
+        self.assertFalse(self.bot.artist_exact_match("Pink", ["P!nk"], ""))
+        self.assertTrue(self.bot.artist_exact_match("LSD", ["L.S.D."], ""))
+
+    def test_artist_exact_still_guards_wrong_artist(self):
+        self.assertFalse(self.bot.artist_exact_match("Torcha", ["Zeds Dead"], "Zeds Dead"))
+        self.assertFalse(self.bot.artist_exact_match("", ["J:Kenzo"], "J:Kenzo"))
+
+    def test_title_compact_fallback(self):
+        self.assertTrue(self.bot.title_exact_match("L.S.D", "LSD"))
+        self.assertFalse(self.bot.title_exact_match("Zbantu Shake", "Battlefield"))
+
+    def test_100_percent_match_jkenzo_row(self):
+        row = {
+            "artist": "J:Kenzo",
+            "artists": ["J:Kenzo"],
+            "title": "Zbantu Shake (Original Mix)",
+        }
+        self.assertTrue(
+            self.bot.is_100_percent_catalog_match(
+                query_artist="JKenzo", query_title="Zbantu Shake (Original Mix)", candidate=row
+            )
+        )
+
+
 class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = load_bot_module()
