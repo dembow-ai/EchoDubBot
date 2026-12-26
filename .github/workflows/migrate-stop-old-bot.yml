@@ -1,0 +1,20 @@
+# One-off cutover helper: stops the bot on the OLD box (where this runner
+# lives) so the new box can start polling with the same token conflict-free.
+name: Stop old bot for cutover
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stop:
+    runs-on: [self-hosted, echodubbot, boxd]
+    steps:
+      - name: Stop echodubbot service
+        run: |
+          set -euo pipefail
+          sudo systemctl stop echodubbot || true
+          sudo systemctl disable echodubbot || true
+          echo "old bot stopped; getUpdates free for the new box"

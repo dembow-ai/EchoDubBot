@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Append a download lifecycle event to the queue events file (JSONL).
+# Usage: music-event-log <queued|completed|failed> <provider> <title> <url> <log> <rc>
+set -euo pipefail
+
+EVENT="${1:-}"
+PROVIDER="${2:-}"
+TITLE="${3:-}"
+URL="${4:-}"
+LOG="${5:-}"
+RC="${6:-}"
+FILE="${ECHO_DUB_EVENTS_FILE:-/root/music-automation/events.jsonl}"
+mkdir -p "$(dirname "$FILE")"
+
+/usr/bin/python3 - "$FILE" "$EVENT" "$PROVIDER" "$TITLE" "$URL" "$LOG" "$RC" <<'PY'
+import datetime
+import json
+import sys
+
+path, event, provider, title, url, log, rc = sys.argv[1:8]
+try:
+    rc_value = int(rc) if rc not in ("", None) else None
+except ValueError:
+    rc_value = rc or None
+row = {
+    "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "event": event or "",
+    "provider": provider or "",
+    "title": title or "",
+    "url": url or "",
+    "log": log or "",
+    "rc": rc_value,
+}
+with open(path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+PY
