@@ -555,6 +555,17 @@ def normalize_match_text(value: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def compact_match_text(value: str) -> str:
+    """Like normalize_match_text but punctuation is deleted, not spaced.
+
+    Catches stylings where one side omits the punctuation entirely, e.g.
+    catalog artist "J:Kenzo" vs query "JKenzo", or "L.S.D." vs "LSD".
+    """
+    s = (value or "").casefold()
+    s = _FEAT_CLAUSE_RE.sub(" ", s)
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
 def split_artist_title_query(query: str) -> tuple[str, str]:
     q = strip_wrapping_quotes(query)
     if " - " in q:
@@ -597,19 +608,31 @@ def parse_dl_text_query(raw: str) -> tuple[str, str, str]:
 
 def artist_exact_match(query_artist: str, candidate_artists: list[str] | None, primary: str) -> bool:
     qa = normalize_match_text(query_artist)
+    qa_compact = compact_match_text(query_artist)
     if not qa:
         return False
     pool = [normalize_match_text(a) for a in (candidate_artists or []) if a]
     if primary:
         pool.append(normalize_match_text(primary))
     pool = [p for p in pool if p]
-    return qa in pool
+    if qa in pool:
+        return True
+    if qa_compact:
+        compact_pool = [compact_match_text(a) for a in (candidate_artists or []) if a]
+        if primary:
+            compact_pool.append(compact_match_text(primary))
+        return qa_compact in [c for c in compact_pool if c]
+    return False
 
 
 def title_exact_match(query_title: str, candidate_title: str) -> bool:
     qt = normalize_match_text(query_title)
     ct = normalize_match_text(candidate_title)
-    return bool(qt) and qt == ct
+    if bool(qt) and qt == ct:
+        return True
+    qt_compact = compact_match_text(query_title)
+    ct_compact = compact_match_text(candidate_title)
+    return bool(qt_compact) and qt_compact == ct_compact
 
 
 def is_100_percent_catalog_match(
