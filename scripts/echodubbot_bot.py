@@ -2115,6 +2115,12 @@ async def queue_any_link_dl(
             )
         except Exception:
             links = []
+        # A pasted Bandcamp link IS a purchase page — offer it directly when
+        # the release is Bandcamp-only and not on the three services.
+        if "bandcamp.com" in (url or "").lower():
+            links = [{"provider": "Bandcamp", "url": url}] + [
+                l for l in links if "bandcamp.com" not in (l.get("url") or "").lower()
+            ]
         reply = build_unavailable_reply(
             label or url, links, "Not found on Qobuz, Tidal or Deezer."
         )
