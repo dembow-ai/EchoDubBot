@@ -1,0 +1,5 @@
+{
+  "setup": ["pip install -r requirements.txt", "cp .env.example .env"],
+  "teardown": ["rm -f .env"],
+  "run": ["python3 scripts/echodubbot_bot.py"]
+}
