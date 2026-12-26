@@ -110,6 +110,10 @@ def _bandcamp(url: str) -> dict | None:
         return None
     kind = "album" if re.search(r"/album/", url, re.I) else "track"
     html = _get_text(url)
+    if not html and url != url.lower():
+        # Bandcamp routes are case-sensitive on the path and its slugs are
+        # always lowercase — retry the lowercased URL for pasted /ALBUM/ links.
+        html = _get_text(url.lower())
     if not html:
         return None
     # 1) JSON-LD — current Bandcamp markup (MusicRecording=track, MusicAlbum=album).

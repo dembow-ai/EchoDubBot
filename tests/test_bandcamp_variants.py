@@ -89,12 +89,21 @@ class BandcampVariantTests(unittest.TestCase):
         html = "<meta property='og:title' content='Page Not Found'>"
         self.assertIsNone(bandcamp("https://x.bandcamp.com/album/nope", html))
 
-    def test_uppercase_url(self):
+    def test_uppercase_url_retries_lowercased_path(self):
+        # Bandcamp 404s uppercase paths; the parser retries the lowercased URL.
         html = (
-            '<meta property="og:title" content="Isles, by Bicep">'
-            '<meta property="og:site_name" content="Bicep">'
+            '<script type="application/ld+json">{"@type": "MusicAlbum", '
+            '"name": "Isles", "byArtist": {"name": "Bicep"}}</script>'
         )
-        out = bandcamp("HTTPS://BICEP.BANDCAMP.COM/ALBUM/ISLES", html)
+        calls = []
+
+        def fake_get(u):
+            calls.append(u)
+            return html if u.islower() else None
+
+        with mock.patch.object(lm, "_get_text", side_effect=fake_get):
+            out = lm.extract("HTTPS://BICEP.BANDCAMP.COM/ALBUM/ISLES")
+        self.assertEqual(calls[-1], "https://bicep.bandcamp.com/album/isles")
         self.assertEqual(out["kind"], "album")
         self.assertEqual(out["title"], "Isles")
 
